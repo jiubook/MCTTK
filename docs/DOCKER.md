@@ -23,10 +23,15 @@
 cp .env.sample .env
 # 编辑 .env，填入以下内容：
 # OPENAI_API_KEY=你的API密钥
+# OPENAI_API_KEY_2=第二个翻译 API 的密钥（可选，按 config.json 的 api_key_env 命名）
 # MCBBS_USERNAME=你的用户名
 # MCBBS_PASSWORD=你的密码
 # BILI_SESSDATA= / BILI_JCT=（可选，投 B站专栏才需要；留空则用 config/bili_cookies.json）
 ```
+
+Compose 会通过 `env_file` 把 `.env` 里的全部变量透传进容器；配置了多翻译 provider 时，
+按 `config.json` 里对应的 `api_key_env` 在 `.env` 补上变量即可，不需要改 compose 文件。
+手动 `docker run` 时容器只能读到 `-e` 显式传入的变量，额外 provider 的密钥也要逐条加 `-e`。
 
 2. 若还没有本地配置，先 `cp config/config.sample.json config/config.json`（`config/config.json` 不入库），
    确认其中的 API 配置正确，然后启动：

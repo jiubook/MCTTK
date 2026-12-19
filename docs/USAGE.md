@@ -65,6 +65,65 @@ cp config/config.sample.json config/config.json   # Windows PowerShell: Copy-Ite
 }
 ```
 
+#### 多 API 与评审模式（可选）
+
+不配置下面两个新段时，程序完全沿用旧流程：只使用 `openai_compat`，由它翻译一遍。
+
+需要多个 API / API Key 时，用 `translation_providers` 定义 provider，用 `translation` 选择模式：
+
+```json
+{
+  "translation": {
+    "mode": "review",
+    "selected": "api1",
+    "main": "api1",
+    "reviewers": ["api1", "api2"],
+    "review_rounds": 1
+  },
+  "translation_providers": {
+    "api1": {
+      "host": "api.your-provider.com",
+      "endpoint": "/v1/chat/completions",
+      "api_key": "sk-xxx",
+      "api_key_env": "OPENAI_API_KEY",
+      "model": "gpt-4o",
+      "json_schema": true,
+      "max_tokens": 10000,
+      "timeout": 120
+    },
+    "api2": {
+      "host": "api.another-provider.com",
+      "endpoint": "/v1/chat/completions",
+      "api_key": "",
+      "api_key_env": "OPENAI_API_KEY_2",
+      "model": "another-model"
+    }
+  }
+}
+```
+
+- `translation_providers` 里的 provider id 可以自定义（如 `api1`、`api2`）；一旦填了它，就不再使用
+  `openai_compat`，迁移时把原来那组 host / endpoint / api_key / model 抄进 `api1` 即可。
+  `api_key_env` 可选；每个 provider 可以读自己的环境变量，留空则只用 `api_key`。
+  用 Docker Compose 部署时 `.env` 会整份透传进容器，把额外 provider 的变量写进 `.env` 即可；
+  手动 `docker run` 需要为每个变量加 `-e`（详见 [`docs/DOCKER.md`](DOCKER.md)）。
+- `mode: "only"`（默认）：只由 `selected` 指定的 provider 翻译一遍。只配置了一个 provider 时可省略
+  `selected`；配置了多个 provider 时必须指定，否则启动时报错。不调用评审。
+- `mode: "review"`：主翻译由 `main` 完成（省略时用 `selected`，只有一个 provider 时自动用它），
+  再交给 `reviewers` 列表里的 provider 依次评审。`reviewers` 省略或为空时默认用 `[main]`，
+  所以只填一个 api&key 也能用同一个 provider 翻译后再评审；`reviewers` 里也可以填主 provider。
+- 每轮按 `reviewers` 的顺序各评审一次；`review_rounds` 决定跑几轮（默认 1，允许 1～5）。
+  例如 `["api1", "api2"]` + `review_rounds: 2` 的执行顺序是
+  `api1 → api2 → api1 → api2`；只写 `["api2"]` + `2` 就是 `api2 → api2`。
+- 评审覆盖标题、正文、摘要。摘要的 API 初稿与本地兜底截取都会送审。评审请求包含评审提示词（`prompts.translate_review_system`）、
+  `source_text`（英文原文；摘要为参考正文）、`translated_text`（当前译文）以及按内容选中的术语对照。
+  正文按现有翻译批次评审，不改变批次边界。
+- 评审失败、返回无法解析或条目缺失时，该条保留上一版译文并记录告警，继续下一轮/下一评审；
+  主翻译失败仍按旧逻辑处理，评审不会把主翻译结果丢掉。
+- 为什么单独用 `prompts.translate_review_system`：原翻译提示词只负责从英文产出译文，
+  没有要求对照初稿检查语病、流畅度与拗口表达，也不约束评审条目的 id 对应关系；
+  评审需要独立指令，避免改坏主翻译提示词，也方便单独调整审校风格。
+
 如果需要自动发布到 MCBBS：
 
 ```json
@@ -688,7 +747,8 @@ B站「动态-专栏」只预览正文开头约 90 字（实测 93 字，见
 - **兜底**：摘要请求失败（含 `translate_text` 兜不住的请求异常）、返回为空，或 `summary.enabled`
   为 `false` 时，退回本地截取：优先正文前几段 `p` 块，整篇只有列表/标题时退而取这些块——
   摘要粗糙可以接受，开头空着不行，**任何情况下都不能因此跳过整篇文章**。这条兜底路径才按字数截
-  （它本身就是一段截取）。
+  （它本身就是一段截取）。启用 `translation.mode: "review"` 时，这条本地兜底摘要也会送评审；
+  评审失败或清洗后为空时仍保留兜底文本。
 - **顺序**：摘要 → 开头模块（署名等）→ 标题 → 元信息 → 正文。摘要必须第一个，「动态-专栏」才会显示它，
   MCBBS 版则排在「【本文Ai翻译及Ai排版借助了：…】」署名模块前面。
 - **渲染**：摘要按纯文本处理（`**摘要：**` + 内容直接交给 Markdown 渲染器），**不走模块那套
@@ -957,9 +1017,18 @@ git diff --cached --quiet || {
     "max_tokens": 10000,
     "timeout": 120
   },
+  "translation": {
+    "mode": "only",
+    "selected": "",
+    "main": "",
+    "reviewers": [],
+    "review_rounds": 1
+  },
+  "translation_providers": {},
   "prompts": {
     "translate_text_default": "…",
     "translate_blocks_system": "…",
+    "translate_review_system": "…",
     "translate_title_system": "…",
     "summarize_system": "…"
   },
@@ -1096,6 +1165,8 @@ git diff --cached --quiet || {
 
 - **首次运行**：程序会自动将当前所有新闻标记为已处理，下次运行才开始处理真正的新新闻，避免刷屏
 - **API Key**：支持通过环境变量 `OPENAI_API_KEY` 传入，优先级高于 config.json
+- **多 API 评审**：`translation.mode` 选 `review` 时按 `reviewers` 顺序逐轮润色标题、正文、摘要；
+  评审返回异常时保留上一版，不会覆盖主翻译结果。详见上方「多 API 与评审模式」
 - **MCBBS 账号**：支持通过环境变量 `MCBBS_USERNAME` / `MCBBS_PASSWORD` 传入
 - **B站专栏**：`bilibili.enabled` 默认关闭。凭据是浏览器登录后的 cookie（`SESSDATA` + `bili_jct`），
   放 `.env` 或 `config/bili_cookies.json`（两者都不入库），日志里不会打印。`submit: "draft"` 只存草稿、

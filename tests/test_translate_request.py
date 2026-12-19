@@ -11,6 +11,7 @@ import pytest
 import requests
 
 import mcttk.news.translator as translator
+from mcttk.core.config import resolve_translation_roles
 
 
 def _cfg(**overrides):
@@ -161,6 +162,34 @@ class TestResponseFormatFallback:
         # 第二次调用不再白白撞一次 json_schema 的 400
         assert payloads[0]["response_format"] == {"type": "json_object"}
 
+    def test_rejection_is_isolated_by_endpoint(self, monkeypatch):
+        def provider(endpoint):
+            return {
+                "id": "same-model",
+                "host": "api.fake-host.test",
+                "endpoint": endpoint,
+                "api_key": "sk-test",
+                "model": "test-model",
+                "json_schema": True,
+                "max_tokens": 100,
+                "timeout": 10,
+            }
+
+        _install_responses(monkeypatch, [_bad_request(JSON_SCHEMA_400), _ok("{}")])
+        translator.translate_text(
+            "hello", config=_cfg(), glossary={}, use_glossary=False,
+            response_schema=SCHEMA, provider=provider("/v1/chat/completions"),
+        )
+
+        payloads = _install_responses(monkeypatch, [_ok("{}")])
+        translator.translate_text(
+            "hello", config=_cfg(), glossary={}, use_glossary=False,
+            response_schema=SCHEMA, provider=provider("/v2/chat/completions"),
+        )
+
+        # 一个端点拒绝 json_schema 不能让同 host+model 的另一个端点跟着降级
+        assert payloads[0]["response_format"]["type"] == "json_schema"
+
     def test_other_400_is_not_treated_as_format_rejection(self, monkeypatch, capsys):
         error = "Authentication Fails, Your api key is invalid"
         payloads = _install_responses(
@@ -242,3 +271,59 @@ class TestTlsVerify:
 
     def test_verify_ssl_false_still_opts_out(self, monkeypatch):
         assert self._captured_verify(monkeypatch, {"verify_ssl": False}) is False
+
+
+class TestProviderRouting:
+    def _multi_cfg(self):
+        provider = {
+            "host": "api.fake-host.test",
+            "endpoint": "/v1/chat/completions",
+            "api_key": "sk-test",
+            "model": "test-model",
+            "json_schema": True,
+            "max_tokens": 100,
+            "timeout": 10,
+        }
+        cfg = _cfg()
+        cfg["translation"] = {"mode": "review", "main": "api1", "reviewers": ["api2"]}
+        cfg["translation_providers"] = {
+            "api1": {**provider, "host": "api1.fake-host.test", "model": "model-1"},
+            "api2": {**provider, "host": "api2.fake-host.test", "model": "model-2"},
+        }
+        return cfg
+
+    def test_default_provider_is_main_in_review_mode(self, monkeypatch):
+        captured = []
+
+        def fake_post(url, json=None, headers=None, **kwargs):
+            captured.append((url, json, headers))
+            return _ok("{}")
+
+        monkeypatch.setattr(translator.requests, "post", fake_post)
+        cfg = self._multi_cfg()
+
+        translator.translate_text("hello", config=cfg, glossary={}, use_glossary=False)
+
+        url, payload, headers = captured[0]
+        assert url == "https://api1.fake-host.test/v1/chat/completions"
+        assert payload["model"] == "model-1"
+        assert headers["Authorization"] == "Bearer sk-test"
+
+    def test_reviewer_provider_uses_its_own_endpoint(self, monkeypatch):
+        captured = []
+
+        def fake_post(url, json=None, headers=None, **kwargs):
+            captured.append((url, json))
+            return _ok("{}")
+
+        monkeypatch.setattr(translator.requests, "post", fake_post)
+        cfg = self._multi_cfg()
+        reviewer = resolve_translation_roles(cfg)["reviewers"][0]
+
+        translator.translate_text(
+            "hello", config=cfg, glossary={}, use_glossary=False, provider=reviewer,
+        )
+
+        url, payload = captured[0]
+        assert url == "https://api2.fake-host.test/v1/chat/completions"
+        assert payload["model"] == "model-2"

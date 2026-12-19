@@ -8,7 +8,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
-from mcttk.core.config import _get_cfg, config_int
+from mcttk.core.config import (
+    TranslationConfigError,
+    _get_cfg,
+    config_int,
+    resolve_translation_roles,
+)
 from mcttk.core.glossary import (
     _get_glossary,
     build_glossary_prompt_for,
@@ -137,24 +142,32 @@ def _salvage_translation_items(raw: str) -> list[dict]:
     return salvaged
 
 
-# 记录服务端拒绝过的 response_format（host, model, 类型），
-# 避免同一个模型在本次运行里每次调用都白白撞一次 400。
+# 记录服务端拒绝过的 response_format（host, endpoint, model, 类型），
+# 避免同一个端点上的模型在本次运行里每次调用都白白撞一次 400；
+# 不同端点可能能力不同，必须按实际请求目标隔离判断。
 _REJECTED_RESPONSE_FORMATS = set()
 
 
-def _response_format_candidates(cfg, response_schema):
+def _rejected_format_key(provider, format_type):
+    """结构化输出降级判定按请求目标隔离：同一 host+model 的不同 endpoint 互不影响。"""
+    return (
+        str(provider.get("host", "")),
+        str(provider.get("endpoint", "")),
+        str(provider.get("model", "")),
+        format_type,
+    )
+
+
+def _response_format_candidates(provider, response_schema):
     """按服务端能力从强到弱排列本次请求可用的 response_format。
 
     不同 OpenAI 兼容服务端的结构化输出能力不同：有的支持完整的 json_schema，
     DeepSeek 只支持 {"type": "json_object"}，还有的服务端两者都不支持。
     候选末尾的 None 表示完全不传 response_format，退回用提示词约束 JSON。
     """
-    oc = cfg.get("openai_compat", {})
-    if not response_schema or not oc.get("json_schema", True):
+    if not response_schema or not provider.get("json_schema", True):
         return [None]
 
-    host = str(oc.get("host", ""))
-    model = str(oc.get("model", ""))
     candidates = [
         {
             "type": "json_schema",
@@ -169,7 +182,7 @@ def _response_format_candidates(cfg, response_schema):
     ]
     return [
         fmt for fmt in candidates
-        if fmt is None or (host, model, fmt["type"]) not in _REJECTED_RESPONSE_FORMATS
+        if fmt is None or _rejected_format_key(provider, fmt["type"]) not in _REJECTED_RESPONSE_FORMATS
     ]
 
 
@@ -225,39 +238,20 @@ def _is_response_format_rejected(response):
     return "response_format" in body or "json_schema" in body or "json schema" in body
 
 
-def translate_text(text, system_prompt=None, use_glossary=True, config=None, glossary=None,
-                   response_schema=None):
-    """
-    调用 OpenAI 兼容 API 翻译文本（支持自动重试）
-
-    Args:
-        text: 待翻译的文本
-        system_prompt: 系统提示词（可选）
-        use_glossary: 是否使用词汇表动态添加术语对照（默认 True）
-        config: 配置字典，None 时使用模块级 CFG
-        glossary: 词汇表字典，None 时使用模块级 GLOSSARY
-        response_schema: JSON Schema dict，传入且 openai_compat.json_schema 为真时
-            启用结构化输出，强制模型返回符合该 schema 的 JSON
-    """
-    cfg = config or _get_cfg()
-    gls = glossary if glossary is not None else _get_glossary()
-    system_prompt = system_prompt or cfg["prompts"]["translate_text_default"]
-
-    # 动态添加相关术语到提示词
-    if use_glossary and gls:
-        system_prompt = system_prompt + build_glossary_prompt_for(text, gls)
-
-    host = cfg["openai_compat"]["host"]
-    endpoint = cfg["openai_compat"]["endpoint"]
-    api_key = cfg["openai_compat"]["api_key"]
-    model = cfg["openai_compat"]["model"]
+def _call_provider(provider, cfg, text, system_prompt, response_schema=None):
+    """用指定 provider 发起一次翻译请求（内部含重试与结构化输出降级）。"""
+    provider_id = provider.get("id") or "openai_compat"
+    host = provider["host"]
+    endpoint = provider["endpoint"]
+    api_key = provider["api_key"]
+    model = provider["model"]
     max_tokens = config_int(
-        cfg["openai_compat"].get("max_tokens", 10000), 10000,
-        name="openai_compat.max_tokens", minimum=1,
+        provider.get("max_tokens", 10000), 10000,
+        name=f"{provider_id}.max_tokens", minimum=1,
     )
     timeout = config_int(
-        cfg["openai_compat"].get("timeout", 120), 120,
-        name="openai_compat.timeout", minimum=1,
+        provider.get("timeout", 120), 120,
+        name=f"{provider_id}.timeout", minimum=1,
     )
     # 翻译请求带着 bearer API key，这里的 verify 必须是 ca_bundle/verify_ssl 的统一判定，
     # 否则配了 ca_bundle 的 TLS 解密环境会在这一步直接证书报错
@@ -269,13 +263,13 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
     proxies = _make_proxies(cfg)
 
     if not api_key or "********" in api_key:
-        log_error("[翻译] 错误: 未配置 API Key")
+        log_error("[翻译] 错误: provider %s 未配置 API Key", provider_id)
         return None
     if not host or "example" in host:
-        log_error("[翻译] 错误: 未配置 API Host")
+        log_error("[翻译] 错误: provider %s 未配置 API Host", provider_id)
         return None
     if not model or "your-" in model:
-        log_error("[翻译] 错误: 未配置 Model")
+        log_error("[翻译] 错误: provider %s 未配置 Model", provider_id)
         return None
 
     api_url = f"https://{host}{endpoint}"
@@ -287,7 +281,7 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
     }
     # 结构化输出：仅在调用方提供 schema 且配置开启时使用。
     # 服务端不支持当前方式时按候选列表降级，见 _response_format_candidates。
-    format_candidates = _response_format_candidates(cfg, response_schema)
+    format_candidates = _response_format_candidates(provider, response_schema)
     format_index = 0
 
     retry_count = 0
@@ -307,8 +301,8 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
         try:
             if retry_count > 0:
                 log_warning(f"[翻译] 第 {retry_count} 次重试（共 {max_retries} 次）...")
-            log_debug("[翻译] 请求: model=%s host=%s 输入 %d 字符 提示词 %d 字符",
-                      model, host, len(text), len(system_prompt))
+            log_debug("[翻译] 请求: provider=%s model=%s host=%s 输入 %d 字符 提示词 %d 字符",
+                      provider_id, model, host, len(text), len(system_prompt))
             call_started = time.monotonic()
             response = requests.post(
                 api_url, json=payload, headers=headers,
@@ -316,7 +310,7 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
             )
             # 服务端不支持该结构化输出方式时立即降级，不占用重试次数
             if current_format and _is_response_format_rejected(response):
-                _REJECTED_RESPONSE_FORMATS.add((host, model, current_format["type"]))
+                _REJECTED_RESPONSE_FORMATS.add(_rejected_format_key(provider, current_format["type"]))
                 log_warning("[翻译] 服务端不支持 response_format=%s，降级重试: %s",
                             current_format['type'], _short_error(response))
                 format_index += 1
@@ -326,8 +320,8 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
             choice = result["choices"][0]
             content = choice["message"]["content"]
             usage = result.get("usage") or {}
-            log_info("[翻译] API 调用完成: 输入 %d 字符 → 输出 %d 字符，用时 %s，tokens %s→%s",
-                     len(text), len(content or ""), elapsed_since(call_started),
+            log_info("[翻译] API 调用完成(%s): 输入 %d 字符 → 输出 %d 字符，用时 %s，tokens %s→%s",
+                     provider_id, len(text), len(content or ""), elapsed_since(call_started),
                      usage.get("prompt_tokens", "-"), usage.get("completion_tokens", "-"))
             if choice.get("finish_reason") == "length":
                 # 输出被 max_tokens 截断：调用方会靠拆分重试补救，这里只做提示
@@ -359,6 +353,38 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
     else:
         log_error("[翻译] 已重试 %d 次仍失败，跳过本次翻译（输入 %d 字符）", max_retries, len(text))
     return None
+
+
+def translate_text(text, system_prompt=None, use_glossary=True, config=None, glossary=None,
+                   response_schema=None, provider=None):
+    """
+    调用 OpenAI 兼容 API 翻译文本（支持自动重试）
+
+    Args:
+        text: 待翻译的文本
+        system_prompt: 系统提示词（可选）
+        use_glossary: 是否使用词汇表动态添加术语对照（默认 True）
+        config: 配置字典，None 时使用模块级 CFG
+        glossary: 词汇表字典，None 时使用模块级 GLOSSARY
+        response_schema: JSON Schema dict，传入且所用 provider 的 json_schema 为真时
+            启用结构化输出，强制模型返回符合该 schema 的 JSON
+        provider: 已解析的 provider 配置；None 时按 only/review 配置取主翻译 provider
+    """
+    cfg = config or _get_cfg()
+    gls = glossary if glossary is not None else _get_glossary()
+    system_prompt = system_prompt or cfg["prompts"]["translate_text_default"]
+
+    # 动态添加相关术语到提示词
+    if use_glossary and gls:
+        system_prompt = system_prompt + build_glossary_prompt_for(text, gls)
+
+    if provider is None:
+        try:
+            provider = resolve_translation_roles(cfg)["main"]
+        except TranslationConfigError as e:
+            log_error("[翻译] 翻译配置错误: %s", e)
+            return None
+    return _call_provider(provider, cfg, text, system_prompt, response_schema)
 
 
 def _chunk_items_for_translation(items, max_chars=1000, max_items=10):
@@ -469,12 +495,199 @@ def _item_translate_idx(item: dict) -> int:
     return -1
 
 
+_BATCH_TRANSLATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "translations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "translated_text": {"type": "string"}
+                },
+                "required": ["id", "translated_text"],
+                "additionalProperties": False
+            }
+        }
+    },
+    "required": ["translations"],
+    "additionalProperties": False
+}
+
+
+def _review_roles(cfg: dict) -> dict | None:
+    """review 模式返回解析后的角色；only 模式或配置错误返回 None。"""
+    try:
+        roles = resolve_translation_roles(cfg)
+    except TranslationConfigError as e:
+        log_warning("[评审] 翻译配置错误，跳过评审: %s", e)
+        return None
+    return roles if roles["mode"] == "review" else None
+
+
+def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
+    """严格解析评审返回，返回 {原始 id: 润色后译文}。
+
+    与主翻译不同，评审不能沿用"截断抢救"或按数值索引归一 id 的宽容策略：
+    评审响应不完整、id 拼写不一致或译文不是字符串时，必须保留上一版，
+    否则一次损坏的评审会覆盖已完成的译文。
+    """
+    parsed = _parse_json_response(raw)
+    if isinstance(parsed, dict):
+        entries = parsed.get("translations")
+    elif isinstance(parsed, list):
+        entries = parsed
+    else:
+        entries = None
+    if not isinstance(entries, list):
+        log_warning("[评审] %s 返回不是完整 JSON，保留上一版", label)
+        return {}
+
+    allowed_ids = {str(item["id"]) for item in review_items}
+    updated = {}
+    rejected: set[str] = set()
+    duplicated: set[str] = set()
+    invalid_values = 0
+    for obj in entries:
+        if not isinstance(obj, dict):
+            continue
+        item_id = obj.get("id")
+        if not isinstance(item_id, str) or item_id not in allowed_ids:
+            rejected.add(str(item_id))
+            continue
+        value = obj.get("translated_text")
+        if not isinstance(value, str):
+            invalid_values += 1
+            continue
+        text = _clean_translation_value(value)
+        if not text:
+            continue
+        if item_id in updated:
+            duplicated.add(item_id)
+            continue
+        updated[item_id] = text
+    if rejected:
+        log_warning("[评审] %s 忽略了不属于当前批次的 id: %s",
+                    label, ", ".join(sorted(rejected)))
+    if invalid_values:
+        log_warning("[评审] %s 忽略了 %d 个 translated_text 非字符串的条目",
+                    label, invalid_values)
+    if duplicated:
+        log_warning("[评审] %s 忽略了重复的 id（保留首次出现的译文）: %s",
+                    label, ", ".join(sorted(duplicated)))
+    return updated
+
+
+def _review_once(review_items, provider, cfg, gls, label):
+    """调用一个评审 provider 润色一批条目，返回 {原始 id: 润色后译文}。"""
+    try:
+        system_prompt = str((cfg.get("prompts") or {}).get("translate_review_system") or "").strip()
+        if not system_prompt:
+            log_warning("[评审] 未配置 prompts.translate_review_system，跳过 %s", label)
+            return {}
+        if gls:
+            texts = []
+            for item in review_items:
+                for field in ("source_text", "translated_text"):
+                    value = str(item.get(field) or "").strip()
+                    if value:
+                        texts.append(value)
+            if texts:
+                system_prompt += build_glossary_prompt_for(texts, gls, label=label)
+        raw = translate_text(
+            json.dumps(review_items, ensure_ascii=False, indent=0),
+            system_prompt=system_prompt,
+            use_glossary=False,
+            config=cfg,
+            response_schema=_BATCH_TRANSLATION_SCHEMA,
+            provider=provider,
+        )
+        if not raw:
+            return {}
+        return _parse_review_translation(raw, review_items, label)
+    except Exception as e:  # noqa: BLE001 - 评审失败必须回退到上一版，不能影响主翻译结果
+        log_warning("[评审] %s 调用失败，保留上一版: %s", label, e)
+        return {}
+
+
+def _run_review_chain(review_items, roles, cfg, gls, label):
+    """按 reviewers 顺序跑 review_rounds 轮评审，返回 (当前条目, 被采纳过的条目 id)。"""
+    current = [
+        {
+            "id": str(item["id"]),
+            "source_text": str(item.get("source_text") or ""),
+            "translated_text": str(item.get("translated_text") or ""),
+        }
+        for item in review_items
+    ]
+    reviewed_ids: set[str] = set()
+    for round_index in range(1, roles["rounds"] + 1):
+        for provider in roles["reviewers"]:
+            active = [
+                item for item in current
+                if str(item.get("translated_text") or "").strip()
+            ]
+            if not active:
+                return current, reviewed_ids
+            stage_label = f"{label} 第 {round_index} 轮 {provider['id']}"
+            updated = _review_once(active, provider, cfg, gls, stage_label)
+            if not updated:
+                log_warning("[评审] %s 未产出有效润色，保留上一版", stage_label)
+                continue
+            active_by_id = {str(item["id"]): item for item in active}
+            changed = 0
+            for item_id, text in updated.items():
+                target = active_by_id.get(item_id)
+                if target is not None:
+                    target["translated_text"] = text
+                    reviewed_ids.add(item_id)
+                    changed += 1
+            missing = len(active) - changed
+            log_info(
+                "[评审] %s 完成：%d/%d 项%s",
+                stage_label, changed, len(active),
+                f"，{missing} 项保留上一版" if missing else "",
+            )
+    return current, reviewed_ids
+
+
+def _apply_review_chain(review_items, roles, cfg, gls, label):
+    """按 reviewers 顺序跑 review_rounds 轮评审；失败或缺失条目保留上一版。"""
+    current, _ = _run_review_chain(review_items, roles, cfg, gls, label)
+    return current
+
+
+def review_translation(text, source_text="", label="译文", config=None, glossary=None):
+    """对一段已完成的主翻译结果执行评审链；only 模式或评审失败时原样返回。"""
+    if not text:
+        return text
+    cfg = config or _get_cfg()
+    gls = glossary if glossary is not None else _get_glossary()
+    roles = _review_roles(cfg)
+    if roles is None:
+        return text
+    items = [{
+        "id": "t0000",
+        "source_text": str(source_text or ""),
+        "translated_text": str(text),
+    }]
+    try:
+        reviewed = _apply_review_chain(items, roles, cfg, gls, label)
+    except Exception as e:  # noqa: BLE001 - 评审异常不能影响已完成的主翻译
+        log_warning("[评审] %s 评审异常，保留上一版: %s", label, e)
+        return text
+    polished = str(reviewed[0].get("translated_text") or "").strip()
+    return polished or text
+
+
 def translate_blocks(blocks: list, config=None, glossary=None) -> list:
     """批量翻译内容块"""
     if not blocks:
         return blocks
     cfg = config or _get_cfg()
     gls = glossary if glossary is not None else _get_glossary()
+    review_roles = _review_roles(cfg)
 
     for block in blocks:
         if block.get("type") == "pre":
@@ -521,33 +734,12 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
              len(items_to_translate), len(batches), max(1, max_workers),
              batch_max_chars, batch_max_items)
 
-    # blocks 翻译的 JSON Schema（结构固定，可适配任意批次）
-    blocks_schema = {
-        "type": "object",
-        "properties": {
-            "translations": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string"},
-                        "translated_text": {"type": "string"}
-                    },
-                    "required": ["id", "translated_text"],
-                    "additionalProperties": False
-                }
-            }
-        },
-        "required": ["translations"],
-        "additionalProperties": False
-    }
-
     def run_batch(batch, batch_system_prompt, allow_line_fallback=True):
         """发一批给模型并解析返回，失败返回 {}"""
         translated_result = translate_text(
             json.dumps(batch, ensure_ascii=False, indent=0),
             system_prompt=batch_system_prompt, use_glossary=False, config=cfg,
-            response_schema=blocks_schema
+            response_schema=_BATCH_TRANSLATION_SCHEMA
         )
         if not translated_result:
             return {}
@@ -597,6 +789,28 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
     def translate_batch(batch_index, batch):
         batch_started = time.monotonic()
         batch_translations = translate_items(batch, f"批次 {batch_index + 1}")
+        if batch_translations and review_roles is not None:
+            try:
+                review_items = []
+                for item in batch:
+                    idx = _item_translate_idx(item)
+                    if idx not in batch_translations:
+                        continue
+                    review_items.append({
+                        "id": str(item["id"]),
+                        "source_text": str(item.get("text") or ""),
+                        "translated_text": batch_translations[idx],
+                    })
+                reviewed = _apply_review_chain(
+                    review_items, review_roles, cfg, gls, f"批次 {batch_index + 1}",
+                )
+                for item in reviewed:
+                    idx = _item_translate_idx(item)
+                    text = str(item.get("translated_text") or "").strip()
+                    if idx >= 0 and text:
+                        batch_translations[idx] = text
+            except Exception as e:  # noqa: BLE001 - 评审异常必须保留主翻译结果
+                log_warning("[评审] 批次 %d 评审异常，保留主翻译: %s", batch_index + 1, e)
         if batch_translations:
             log_info("[翻译] 批次 %d/%d 完成: %d/%d 项，用时 %s",
                      batch_index + 1, len(batches), len(batch_translations), len(batch),
@@ -626,7 +840,35 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
 
     def run_repair_batch(batch, batch_system_prompt):
         # 补译只认结构化结果：按行对齐的回退会把解释性文字当成译文
-        return run_batch(batch, batch_system_prompt, allow_line_fallback=False)
+        fixed = run_batch(batch, batch_system_prompt, allow_line_fallback=False)
+        if not fixed or review_roles is None:
+            return fixed
+        # 术语补译的候选也必须经过评审；评审失败的候选不采用，
+        # 以免主 provider 的补译覆盖掉上一版已经评审过的译文。
+        try:
+            review_items = []
+            for item in batch:
+                idx = _item_translate_idx(item)
+                if idx not in fixed:
+                    continue
+                review_items.append({
+                    "id": str(item["id"]),
+                    "source_text": str(item.get("text") or ""),
+                    "translated_text": fixed[idx],
+                })
+            reviewed, reviewed_ids = _run_review_chain(
+                review_items, review_roles, cfg, gls, "词汇表补译",
+            )
+            result = {}
+            for item in reviewed:
+                idx = _item_translate_idx(item)
+                text = str(item.get("translated_text") or "").strip()
+                if str(item["id"]) in reviewed_ids and text:
+                    result[idx] = text
+            return result
+        except Exception as e:  # noqa: BLE001 - 评审异常时放弃补译候选，保留上一版
+            log_warning("[评审] 词汇表补译评审异常，保留上一版: %s", e)
+            return {}
 
     if gls and gls_cfg.get("verify", True) and translate_idx_to_translation:
         translate_idx_to_translation = repair_glossary_misses(
@@ -796,12 +1038,27 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
     if limit <= 0 or not blocks:
         return ""
 
+    excerpt = _summary_text(blocks, _summary_setting(summary_cfg, "input_max_chars", 6000))
+    user_content = f"标题：{title}\n\n正文：\n{excerpt}" if title else f"正文：\n{excerpt}"
+
+    def finalize_summary(candidate: str) -> str:
+        """清洗评审候选；候选为空时保留传入的摘要。"""
+        # 先清洗再判断回退：评审只返回「摘要：」这类会被清空的包装时，
+        # 不能把已经生成的有效摘要覆盖成空串
+        reviewed = review_translation(
+            candidate,
+            source_text=user_content,
+            label="摘要",
+            config=cfg,
+            glossary=gls,
+        )
+        return _clean_summary(reviewed) or candidate
+
     if not summary_cfg.get("enabled", True):
         summary = _local_summary(blocks, limit)
         log_info("[摘要] 已关闭 API 总结，改用正文截取（%d 字）: %s", len(summary), summary)
-        return summary
+        return finalize_summary(summary)
 
-    excerpt = _summary_text(blocks, _summary_setting(summary_cfg, "input_max_chars", 6000))
     if not excerpt:
         return ""
     # 上下限只是"提醒"，写进提示词让模型自己收敛，程序不按字数硬切：更新日志重构时
@@ -817,7 +1074,6 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
         )
     else:
         system_prompt += f"\n输出长度参考：{limit} 个字符左右（不是硬限制）。"
-    user_content = f"标题：{title}\n\n正文：\n{excerpt}" if title else f"正文：\n{excerpt}"
     # 摘要输入取自译文块，正文漏译的英文术语会跟着进来；按输入做术语注入，
     # 只补实际出现的英文，纯中文的 excerpt 不会命中、也就不会多塞对照
     if gls:
@@ -836,7 +1092,8 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
     if not summary:
         summary = _local_summary(blocks, limit)
         log_warning("[摘要] API 没给出可用摘要，改用正文截取（%d 字）: %s", len(summary), summary)
-        return summary
+        return finalize_summary(summary)
+    summary = finalize_summary(summary)
     if len(summary) > limit:
         # 不裁：超上限的摘要照样整条用，只是预览里会被平台从中间截断
         log_info("[摘要] 比参考上限 %d 字长（实际 %d 字），按原样使用", limit, len(summary))
