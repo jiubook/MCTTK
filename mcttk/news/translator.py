@@ -972,6 +972,13 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
         summary = _local_summary(blocks, limit)
         log_warning("[摘要] API 没给出可用摘要，改用正文截取（%d 字）: %s", len(summary), summary)
         return summary
+    summary = _clean_summary(review_translation(
+        summary,
+        source_text=user_content,
+        label="摘要",
+        config=cfg,
+        glossary=gls,
+    ) or summary)
     if len(summary) > limit:
         # 不裁：超上限的摘要照样整条用，只是预览里会被平台从中间截断
         log_info("[摘要] 比参考上限 %d 字长（实际 %d 字），按原样使用", limit, len(summary))

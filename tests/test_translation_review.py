@@ -405,3 +405,75 @@ class TestTitleReviewHook:
         assert captured["text"] == "标题初稿"
         assert captured["source_text"] == "Title"
         assert captured["label"] == "标题"
+
+
+class TestSummaryReview:
+    def _summary_cfg(self, mode="review"):
+        cfg = _cfg(mode=mode)
+        cfg["prompts"]["summarize_system"] = "写摘要"
+        cfg["summary"] = {"enabled": True, "max_chars": 80, "input_max_chars": 100}
+        cfg["bilibili"] = {"enabled": True}
+        return cfg
+
+    def test_summary_is_reviewed_after_generation(self, monkeypatch):
+        calls = []
+
+        def fake_translate(text, **kwargs):
+            provider = kwargs.get("provider")
+            if provider is None:
+                calls.append(("main", text))
+                return "摘要初稿"
+            calls.append((provider["id"], text))
+            items = json.loads(text)
+            assert items[0]["translated_text"] == "摘要初稿"
+            return _batch_response(items, lambda item: "润色后的摘要")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+        cfg = self._summary_cfg()
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": "正文内容"}],
+            title="标题",
+            config=cfg,
+            glossary={},
+        )
+
+        assert out == "润色后的摘要"
+        assert [name for name, _ in calls] == ["main", "api2"]
+        review_item = json.loads(calls[1][1])[0]
+        assert review_item["source_text"].endswith("正文内容")
+        assert review_item["translated_text"] == "摘要初稿"
+
+    def test_summary_review_failure_keeps_generated_summary(self, monkeypatch):
+        def fake_translate(text, **kwargs):
+            if kwargs.get("provider") is None:
+                return "摘要初稿"
+            return None
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": "正文内容"}],
+            config=self._summary_cfg(),
+            glossary={},
+        )
+
+        assert out == "摘要初稿"
+
+    def test_only_mode_summary_has_no_review_call(self, monkeypatch):
+        providers = []
+
+        def fake_translate(text, **kwargs):
+            providers.append(kwargs.get("provider"))
+            return "摘要初稿"
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": "正文内容"}],
+            config=self._summary_cfg(mode="only"),
+            glossary={},
+        )
+
+        assert out == "摘要初稿"
+        assert providers == [None]
