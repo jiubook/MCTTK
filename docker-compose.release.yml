@@ -21,6 +21,10 @@ services:
       - ./config:/app/config:ro
       # 词表整目录只读挂载：自动词表缺失时不会在容器里被误建成同名目录
       - ./glossary:/app/glossary:ro
+    # 宿主机 .env 整份透传进容器：多 provider 的 api_key_env（如 OPENAI_API_KEY_2）
+    # 只要写进 .env 就能被容器读到，不需要再逐个改这里的 environment 列表
+    env_file:
+      - .env
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - MCBBS_USERNAME=${MCBBS_USERNAME}

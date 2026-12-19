@@ -105,6 +105,8 @@ cp config/config.sample.json config/config.json   # Windows PowerShell: Copy-Ite
 - `translation_providers` 里的 provider id 可以自定义（如 `api1`、`api2`）；一旦填了它，就不再使用
   `openai_compat`，迁移时把原来那组 host / endpoint / api_key / model 抄进 `api1` 即可。
   `api_key_env` 可选；每个 provider 可以读自己的环境变量，留空则只用 `api_key`。
+  用 Docker Compose 部署时 `.env` 会整份透传进容器，把额外 provider 的变量写进 `.env` 即可；
+  手动 `docker run` 需要为每个变量加 `-e`（详见 [`docs/DOCKER.md`](DOCKER.md)）。
 - `mode: "only"`（默认）：只由 `selected` 指定的 provider 翻译一遍。只配置了一个 provider 时可省略
   `selected`；配置了多个 provider 时必须指定，否则启动时报错。不调用评审。
 - `mode: "review"`：主翻译由 `main` 完成（省略时用 `selected`，只有一个 provider 时自动用它），

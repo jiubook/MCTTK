@@ -23,6 +23,10 @@ services:
       # 宿主文件缺失被建成同名目录
       - ./main.py:/app/main.py
       - ./mcttk:/app/mcttk
+    # 宿主机 .env 整份透传进容器：多 provider 的 api_key_env（如 OPENAI_API_KEY_2）
+    # 只要写进 .env 就能被容器读到，不需要再逐个改这里的 environment 列表
+    env_file:
+      - .env
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY}
       - MCBBS_USERNAME=${MCBBS_USERNAME}
