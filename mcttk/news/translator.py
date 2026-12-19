@@ -517,6 +517,59 @@ def _review_roles(cfg: dict) -> dict | None:
     return roles if roles["mode"] == "review" else None
 
 
+def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
+    """严格解析评审返回，返回 {原始 id: 润色后译文}。
+
+    与主翻译不同，评审不能沿用"截断抢救"或按数值索引归一 id 的宽容策略：
+    评审响应不完整、id 拼写不一致或译文不是字符串时，必须保留上一版，
+    否则一次损坏的评审会覆盖已完成的译文。
+    """
+    parsed = _parse_json_response(raw)
+    if isinstance(parsed, dict):
+        entries = parsed.get("translations")
+    elif isinstance(parsed, list):
+        entries = parsed
+    else:
+        entries = None
+    if not isinstance(entries, list):
+        log_warning("[评审] %s 返回不是完整 JSON，保留上一版", label)
+        return {}
+
+    allowed_ids = {str(item["id"]) for item in review_items}
+    updated = {}
+    rejected: set[str] = set()
+    duplicated: set[str] = set()
+    invalid_values = 0
+    for obj in entries:
+        if not isinstance(obj, dict):
+            continue
+        item_id = obj.get("id")
+        if not isinstance(item_id, str) or item_id not in allowed_ids:
+            rejected.add(str(item_id))
+            continue
+        value = obj.get("translated_text")
+        if not isinstance(value, str):
+            invalid_values += 1
+            continue
+        text = _clean_translation_value(value)
+        if not text:
+            continue
+        if item_id in updated:
+            duplicated.add(item_id)
+            continue
+        updated[item_id] = text
+    if rejected:
+        log_warning("[评审] %s 忽略了不属于当前批次的 id: %s",
+                    label, ", ".join(sorted(rejected)))
+    if invalid_values:
+        log_warning("[评审] %s 忽略了 %d 个 translated_text 非字符串的条目",
+                    label, invalid_values)
+    if duplicated:
+        log_warning("[评审] %s 忽略了重复的 id（保留首次出现的译文）: %s",
+                    label, ", ".join(sorted(duplicated)))
+    return updated
+
+
 def _review_once(review_items, provider, cfg, gls, label):
     """调用一个评审 provider 润色一批条目，返回 {idx: 润色后译文}。"""
     try:
@@ -543,14 +596,14 @@ def _review_once(review_items, provider, cfg, gls, label):
         )
         if not raw:
             return {}
-        return _parse_batch_translation(raw, review_items, allow_line_fallback=False)
+        return _parse_review_translation(raw, review_items, label)
     except Exception as e:  # noqa: BLE001 - 评审失败必须回退到上一版，不能影响主翻译结果
         log_warning("[评审] %s 调用失败，保留上一版: %s", label, e)
         return {}
 
 
 def _run_review_chain(review_items, roles, cfg, gls, label):
-    """按 reviewers 顺序跑 review_rounds 轮评审，返回 (当前条目, 至少被评审过一次的 idx)。"""
+    """按 reviewers 顺序跑 review_rounds 轮评审，返回 (当前条目, 被采纳过的条目 id)。"""
     current = [
         {
             "id": str(item["id"]),
@@ -559,7 +612,7 @@ def _run_review_chain(review_items, roles, cfg, gls, label):
         }
         for item in review_items
     ]
-    reviewed_ids: set[int] = set()
+    reviewed_ids: set[str] = set()
     for round_index in range(1, roles["rounds"] + 1):
         for provider in roles["reviewers"]:
             active = [
@@ -573,16 +626,13 @@ def _run_review_chain(review_items, roles, cfg, gls, label):
             if not updated:
                 log_warning("[评审] %s 未产出有效润色，保留上一版", stage_label)
                 continue
-            active_by_idx = {
-                _item_translate_idx(item): item
-                for item in active
-            }
+            active_by_id = {str(item["id"]): item for item in active}
             changed = 0
-            for idx, text in updated.items():
-                target = active_by_idx.get(idx)
+            for item_id, text in updated.items():
+                target = active_by_id.get(item_id)
                 if target is not None:
                     target["translated_text"] = text
-                    reviewed_ids.add(idx)
+                    reviewed_ids.add(item_id)
                     changed += 1
             missing = len(active) - changed
             log_info(
@@ -804,7 +854,7 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
             for item in reviewed:
                 idx = _item_translate_idx(item)
                 text = str(item.get("translated_text") or "").strip()
-                if idx in reviewed_ids and text:
+                if str(item["id"]) in reviewed_ids and text:
                     result[idx] = text
             return result
         except Exception as e:  # noqa: BLE001 - 评审异常时放弃补译候选，保留上一版

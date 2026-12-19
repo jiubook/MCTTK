@@ -214,7 +214,54 @@ class TestReviewFailureFallback:
         blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
 
         assert blocks[0]["translated_text"] == "主译"
-        assert "警告" in capsys.readouterr().out
+        assert "保留上一版" in capsys.readouterr().out
+
+    def test_truncated_review_json_does_not_salvage_partial_items(self, monkeypatch):
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            if kwargs.get("provider") is None:
+                return _batch_response(items, lambda item: "主译")
+            return '{"translations": [{"id": "t0000", "translated_text": "残缺候选"}'
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
+
+        assert blocks[0]["translated_text"] == "主译"
+
+    def test_non_string_reviewed_text_does_not_overwrite(self, monkeypatch):
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            if kwargs.get("provider") is None:
+                return _batch_response(items, lambda item: "主译")
+            return json.dumps({
+                "translations": [
+                    {"id": "t0000", "translated_text": 123},
+                ],
+            }, ensure_ascii=False)
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
+
+        assert blocks[0]["translated_text"] == "主译"
+
+    def test_mismatched_id_alias_does_not_overwrite(self, monkeypatch):
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            if kwargs.get("provider") is None:
+                return _batch_response(items, lambda item: "主译")
+            return json.dumps({
+                "translations": [
+                    {"id": "t0", "translated_text": "别名不该采用"},
+                ],
+            }, ensure_ascii=False)
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
+
+        assert blocks[0]["translated_text"] == "主译"
 
     def test_partial_review_updates_only_valid_items(self, monkeypatch):
         def fake_translate(text, **kwargs):
