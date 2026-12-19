@@ -65,6 +65,60 @@ cp config/config.sample.json config/config.json   # Windows PowerShell: Copy-Ite
 }
 ```
 
+#### 多 API 与评审模式（可选）
+
+不配置下面两个新段时，程序完全沿用旧流程：只使用 `openai_compat`，由它翻译一遍。
+
+需要多个 API / API Key 时，用 `translation_providers` 定义 provider，用 `translation` 选择模式：
+
+```json
+{
+  "translation": {
+    "mode": "only",
+    "selected": "api1",
+    "main": "api1",
+    "reviewers": ["api1", "api2"],
+    "review_rounds": 1
+  },
+  "translation_providers": {
+    "api1": {
+      "host": "api.your-provider.com",
+      "endpoint": "/v1/chat/completions",
+      "api_key": "sk-xxx",
+      "api_key_env": "OPENAI_API_KEY",
+      "model": "gpt-4o",
+      "json_schema": true,
+      "max_tokens": 10000,
+      "timeout": 120
+    },
+    "api2": {
+      "host": "api.another-provider.com",
+      "endpoint": "/v1/chat/completions",
+      "api_key": "",
+      "api_key_env": "OPENAI_API_KEY_2",
+      "model": "another-model"
+    }
+  }
+}
+```
+
+- `translation_providers` 里的 provider id 可以自定义（如 `api1`、`api2`）；一旦填了它，就不再使用
+  `openai_compat`，迁移时把原来那组 host / endpoint / api_key / model 抄进 `api1` 即可。
+  `api_key_env` 可选；每个 provider 可以读自己的环境变量，留空则只用 `api_key`。
+- `mode: "only"`（默认）：只由 `selected` 指定的 provider 翻译一遍。只配置了一个 provider 时可省略
+  `selected`；配置了多个 provider 时必须指定，否则启动时报错。不调用评审。
+- `mode: "review"`：主翻译由 `main` 完成（省略时用 `selected`，只有一个 provider 时自动用它），
+  再交给 `reviewers` 列表里的 provider 依次评审。`reviewers` 省略或为空时默认用 `[main]`，
+  所以只填一个 api&key 也能用同一个 provider 翻译后再评审；`reviewers` 里也可以填主 provider。
+- 每轮按 `reviewers` 的顺序各评审一次；`review_rounds` 决定跑几轮（默认 1，允许 1～5）。
+  例如 `["api1", "api2"]` + `review_rounds: 2` 的执行顺序是
+  `api1 → api2 → api1 → api2`；只写 `["api2"]` + `2` 就是 `api2 → api2`。
+- 评审覆盖标题、正文、摘要。评审请求包含评审提示词（`prompts.translate_review_system`）、
+  `source_text`（英文原文；摘要为参考正文）、`translated_text`（当前译文）以及按内容选中的术语对照。
+  正文按现有翻译批次评审，不改变批次边界。
+- 评审失败、返回无法解析或条目缺失时，该条保留上一版译文并记录告警，继续下一轮/下一评审；
+  主翻译失败仍按旧逻辑处理，评审不会把主翻译结果丢掉。
+
 如果需要自动发布到 MCBBS：
 
 ```json
@@ -957,9 +1011,18 @@ git diff --cached --quiet || {
     "max_tokens": 10000,
     "timeout": 120
   },
+  "translation": {
+    "mode": "only",
+    "selected": "",
+    "main": "",
+    "reviewers": [],
+    "review_rounds": 1
+  },
+  "translation_providers": {},
   "prompts": {
     "translate_text_default": "…",
     "translate_blocks_system": "…",
+    "translate_review_system": "…",
     "translate_title_system": "…",
     "summarize_system": "…"
   },
@@ -1096,6 +1159,8 @@ git diff --cached --quiet || {
 
 - **首次运行**：程序会自动将当前所有新闻标记为已处理，下次运行才开始处理真正的新新闻，避免刷屏
 - **API Key**：支持通过环境变量 `OPENAI_API_KEY` 传入，优先级高于 config.json
+- **多 API 评审**：`translation.mode` 选 `review` 时按 `reviewers` 顺序逐轮润色标题、正文、摘要；
+  评审返回异常时保留上一版，不会覆盖主翻译结果。详见上方「多 API 与评审模式」
 - **MCBBS 账号**：支持通过环境变量 `MCBBS_USERNAME` / `MCBBS_PASSWORD` 传入
 - **B站专栏**：`bilibili.enabled` 默认关闭。凭据是浏览器登录后的 cookie（`SESSDATA` + `bili_jct`），
   放 `.env` 或 `config/bili_cookies.json`（两者都不入库），日志里不会打印。`submit: "draft"` 只存草稿、

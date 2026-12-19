@@ -18,6 +18,14 @@ DEFAULT_CONFIG = {
         "max_tokens": 10000,
         "timeout": 120
     },
+    "translation": {
+        "mode": "only",
+        "selected": "",
+        "main": "",
+        "reviewers": [],
+        "review_rounds": 1,
+    },
+    "translation_providers": {},
     "prompts": {
         "translate_text_default": (
             "你是专业的 Minecraft 游戏翻译。请将下面文本翻译成简体中文。\n"
@@ -43,6 +51,22 @@ DEFAULT_CONFIG = {
             "3. 只翻译文本内容，保留 URL / MC-编号 / 代码块 / 版本号不翻译\n"
             "4. 保留原文的换行\n"
             "5. translated_text 字段为翻译后的简体中文"
+        ),
+        "translate_review_system": (
+            "你是 Minecraft 新闻的中文审校编辑。用户会给出 JSON 数组，每项包含 id、"
+            "source_text（英文原文，摘要审校时为摘要参考正文）与 translated_text"
+            "（当前中文译文或摘要初稿）。请逐条审校并润色 translated_text：检查语病、"
+            "错译、漏译、生硬直译、欧化长句与拗口表达，让读者一读就顺；标题保持标题风格，"
+            "摘要保持一句话摘要，不要扩写成段落。\n"
+            "要求：\n"
+            "1. 不改变原文事实与信息量，不添加原文没有的解释、评价或内容\n"
+            "2. 使用 Minecraft 官方中文译名（Java版），严格遵循提供的术语对照\n"
+            "3. 保留版本号/编号（如 MC-12345）、URL、Markdown 链接目标、代码片段、"
+            "反引号内容与占位符不被改写\n"
+            "4. 返回一个 JSON 对象，格式为：\n"
+            "{\"translations\": [{\"id\": \"t0000\", \"translated_text\": \"润色后的中文\"}]}\n"
+            "5. id、条目数量和顺序必须与输入完全一致\n"
+            "6. 只输出 JSON，不要解释"
         ),
         "translate_title_system": (
             "请将 Minecraft 新闻标题翻译成简体中文。"
@@ -334,6 +358,20 @@ def load_config(config_path: str = None) -> dict:
         if env_key:
             config["openai_compat"]["api_key"] = env_key
 
+    # 多 provider 时每个 provider 可以指定自己的环境变量；
+    # 这里只覆盖显式配置了 api_key_env 的条目，避免把 OPENAI_API_KEY 误套给其它 provider
+    providers = config.get("translation_providers")
+    if isinstance(providers, dict):
+        for entry in providers.values():
+            if not isinstance(entry, dict):
+                continue
+            provider_env = entry.get("api_key_env")
+            if not provider_env:
+                continue
+            provider_key = os.getenv(provider_env)
+            if provider_key:
+                entry["api_key"] = provider_key
+
     return config
 
 
@@ -384,3 +422,162 @@ def config_int(value, default: int, *, name: str, minimum: int | None = None,
         log_warning("[配置] %s 超过上限（%r > %d），按上限处理", name, value, maximum)
         return maximum
     return number
+
+
+class TranslationConfigError(ValueError):
+    """翻译 provider / 角色配置无法解析或缺少必要凭据。"""
+
+
+def _normalize_provider(provider_id: str, entry: dict, *, legacy: bool) -> dict:
+    """把单个 provider 配置补齐成统一形状，避免调用方到处 .get()。"""
+    if not isinstance(entry, dict):
+        raise TranslationConfigError(f"翻译 provider「{provider_id}」必须是对象")
+    source = {**DEFAULT_CONFIG["openai_compat"], **entry} if legacy else entry
+    return {
+        "id": provider_id,
+        "host": str(source.get("host") or "").strip(),
+        "endpoint": str(source.get("endpoint") or "").strip() or "/v1/chat/completions",
+        "api_key": str(source.get("api_key") or ""),
+        "api_key_env": str(source.get("api_key_env") or "").strip(),
+        "model": str(source.get("model") or "").strip(),
+        "json_schema": source.get("json_schema", True),
+        "max_tokens": source.get("max_tokens", 10000),
+        "timeout": source.get("timeout", 120),
+    }
+
+
+def resolve_translation_providers(cfg: dict | None) -> dict[str, dict]:
+    """返回本次配置可用的 provider 表；未配置 translation_providers 时沿用旧 openai_compat。"""
+    cfg = cfg or {}
+    raw = cfg.get("translation_providers")
+    if raw is not None and not isinstance(raw, dict):
+        raise TranslationConfigError("translation_providers 必须是对象（provider id → 配置）")
+    if isinstance(raw, dict) and raw:
+        providers = {}
+        for provider_id, entry in raw.items():
+            key = str(provider_id).strip()
+            if not key:
+                raise TranslationConfigError("translation_providers 的 provider id 不能为空")
+            if key in providers:
+                raise TranslationConfigError(f"翻译 provider id 重复: {key}")
+            providers[key] = _normalize_provider(key, entry, legacy=False)
+        return providers
+
+    legacy = cfg.get("openai_compat")
+    if legacy is not None and not isinstance(legacy, dict):
+        raise TranslationConfigError("openai_compat 必须是对象")
+    return {"openai_compat": _normalize_provider("openai_compat", legacy or {}, legacy=True)}
+
+
+def _provider_id_field(value, field: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise TranslationConfigError(f"{field} 必须是 provider id 字符串")
+    return value.strip()
+
+
+def resolve_translation_roles(cfg: dict | None) -> dict:
+    """解析 only / review 模式下的主翻译与评审 provider。
+
+    返回 {"mode", "main", "main_id", "reviewers", "reviewer_ids", "rounds"}。
+    角色允许指向同一个 provider（同一个 api/key 先翻译再评审）。
+    """
+    cfg = cfg or {}
+    translation = cfg.get("translation")
+    if translation is None:
+        translation = {}
+    elif not isinstance(translation, dict):
+        raise TranslationConfigError("translation 必须是对象")
+
+    mode = str(translation.get("mode") or "only").strip().lower()
+    if mode not in ("only", "review"):
+        raise TranslationConfigError(
+            f"translation.mode 只能是 only 或 review，当前为 {translation.get('mode')!r}"
+        )
+
+    providers = resolve_translation_providers(cfg)
+    selected_id = _provider_id_field(translation.get("selected"), "translation.selected")
+    main_id = _provider_id_field(translation.get("main"), "translation.main")
+
+    if mode == "only":
+        provider_id = selected_id
+        if not provider_id:
+            if len(providers) == 1:
+                provider_id = next(iter(providers))
+            else:
+                raise TranslationConfigError(
+                    "only 模式配置了多个翻译 provider，必须用 translation.selected 指定使用哪一个"
+                )
+        if provider_id not in providers:
+            raise TranslationConfigError(f"translation.selected 指向不存在的 provider: {provider_id}")
+        return {
+            "mode": "only",
+            "main": providers[provider_id],
+            "main_id": provider_id,
+            "reviewers": [],
+            "reviewer_ids": [],
+            "rounds": 1,
+        }
+
+    if not main_id:
+        main_id = selected_id
+    if not main_id:
+        if len(providers) == 1:
+            main_id = next(iter(providers))
+        else:
+            raise TranslationConfigError(
+                "review 模式配置了多个翻译 provider，必须用 translation.main（或 selected）指定主翻译 provider"
+            )
+    if main_id not in providers:
+        raise TranslationConfigError(f"translation.main 指向不存在的 provider: {main_id}")
+
+    reviewers_raw = translation.get("reviewers")
+    if reviewers_raw is None or reviewers_raw == []:
+        reviewer_ids = [main_id]
+    elif not isinstance(reviewers_raw, list):
+        raise TranslationConfigError("translation.reviewers 必须是 provider id 数组")
+    else:
+        reviewer_ids = []
+        for item in reviewers_raw:
+            if not isinstance(item, str) or not item.strip():
+                raise TranslationConfigError("translation.reviewers 每项都必须是非空 provider id 字符串")
+            reviewer_id = item.strip()
+            if reviewer_id not in providers:
+                raise TranslationConfigError(f"translation.reviewers 指向不存在的 provider: {reviewer_id}")
+            reviewer_ids.append(reviewer_id)
+
+    rounds = config_int(
+        translation.get("review_rounds", 1), 1,
+        name="translation.review_rounds", minimum=1, maximum=5,
+    )
+    return {
+        "mode": "review",
+        "main": providers[main_id],
+        "main_id": main_id,
+        "reviewers": [providers[reviewer_id] for reviewer_id in reviewer_ids],
+        "reviewer_ids": reviewer_ids,
+        "rounds": rounds,
+    }
+
+
+def validate_translation_config(cfg: dict | None) -> dict:
+    """启动前校验实际会用到的 provider；未配置完整时抛出可读错误，避免跑到一半才发现。"""
+    roles = resolve_translation_roles(cfg)
+    checked = set()
+    for provider in [roles["main"], *roles["reviewers"]]:
+        provider_id = provider["id"]
+        if provider_id in checked:
+            continue
+        checked.add(provider_id)
+        missing = []
+        if not provider["host"] or "example" in provider["host"]:
+            missing.append("host")
+        if not provider["api_key"] or "********" in provider["api_key"]:
+            missing.append("api_key")
+        if missing:
+            raise TranslationConfigError(
+                f"翻译 provider「{provider_id}」未配置 {' / '.join(missing)}"
+                "（请检查 openai_compat 或 translation_providers）"
+            )
+    return roles
