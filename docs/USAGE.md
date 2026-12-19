@@ -74,7 +74,7 @@ cp config/config.sample.json config/config.json   # Windows PowerShell: Copy-Ite
 ```json
 {
   "translation": {
-    "mode": "only",
+    "mode": "review",
     "selected": "api1",
     "main": "api1",
     "reviewers": ["api1", "api2"],
@@ -118,6 +118,9 @@ cp config/config.sample.json config/config.json   # Windows PowerShell: Copy-Ite
   正文按现有翻译批次评审，不改变批次边界。
 - 评审失败、返回无法解析或条目缺失时，该条保留上一版译文并记录告警，继续下一轮/下一评审；
   主翻译失败仍按旧逻辑处理，评审不会把主翻译结果丢掉。
+- 为什么单独用 `prompts.translate_review_system`：原翻译提示词只负责从英文产出译文，
+  没有要求对照初稿检查语病、流畅度与拗口表达，也不约束评审条目的 id 对应关系；
+  评审需要独立指令，避免改坏主翻译提示词，也方便单独调整审校风格。
 
 如果需要自动发布到 MCBBS：
 
