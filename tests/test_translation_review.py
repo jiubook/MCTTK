@@ -658,6 +658,55 @@ class TestSummaryReview:
 
         assert out == "摘要初稿"
 
+    def test_disabled_api_summary_local_fallback_is_reviewed(self, monkeypatch):
+        calls = []
+
+        def fake_translate(text, **kwargs):
+            provider = kwargs.get("provider")
+            assert provider is not None, "关闭 API 摘要时只应调用评审器"
+            calls.append(provider["id"])
+            items = json.loads(text)
+            assert items[0]["translated_text"] == "正文内容"
+            return _batch_response(items, lambda item: "润色后的摘要")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+        cfg = self._summary_cfg()
+        cfg["summary"]["enabled"] = False
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": "正文内容"}],
+            title="标题",
+            config=cfg,
+            glossary={},
+        )
+
+        assert out == "润色后的摘要"
+        assert calls == ["api2"]
+
+    def test_api_summary_failure_local_fallback_is_reviewed(self, monkeypatch):
+        calls = []
+
+        def fake_translate(text, **kwargs):
+            provider = kwargs.get("provider")
+            if provider is None:
+                calls.append("main")
+                return None
+            calls.append(provider["id"])
+            items = json.loads(text)
+            assert items[0]["translated_text"] == "正文内容"
+            return _batch_response(items, lambda item: "润色后的摘要")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": "正文内容"}],
+            config=self._summary_cfg(),
+            glossary={},
+        )
+
+        assert out == "润色后的摘要"
+        assert calls == ["main", "api2"]
+
     def test_only_mode_summary_has_no_review_call(self, monkeypatch):
         providers = []
 

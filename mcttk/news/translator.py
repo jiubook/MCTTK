@@ -1029,12 +1029,27 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
     if limit <= 0 or not blocks:
         return ""
 
+    excerpt = _summary_text(blocks, _summary_setting(summary_cfg, "input_max_chars", 6000))
+    user_content = f"标题：{title}\n\n正文：\n{excerpt}" if title else f"正文：\n{excerpt}"
+
+    def finalize_summary(candidate: str) -> str:
+        """清洗评审候选；候选为空时保留传入的摘要。"""
+        # 先清洗再判断回退：评审只返回「摘要：」这类会被清空的包装时，
+        # 不能把已经生成的有效摘要覆盖成空串
+        reviewed = review_translation(
+            candidate,
+            source_text=user_content,
+            label="摘要",
+            config=cfg,
+            glossary=gls,
+        )
+        return _clean_summary(reviewed) or candidate
+
     if not summary_cfg.get("enabled", True):
         summary = _local_summary(blocks, limit)
         log_info("[摘要] 已关闭 API 总结，改用正文截取（%d 字）: %s", len(summary), summary)
-        return summary
+        return finalize_summary(summary)
 
-    excerpt = _summary_text(blocks, _summary_setting(summary_cfg, "input_max_chars", 6000))
     if not excerpt:
         return ""
     # 上下限只是"提醒"，写进提示词让模型自己收敛，程序不按字数硬切：更新日志重构时
@@ -1050,7 +1065,6 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
         )
     else:
         system_prompt += f"\n输出长度参考：{limit} 个字符左右（不是硬限制）。"
-    user_content = f"标题：{title}\n\n正文：\n{excerpt}" if title else f"正文：\n{excerpt}"
     # 摘要输入取自译文块，正文漏译的英文术语会跟着进来；按输入做术语注入，
     # 只补实际出现的英文，纯中文的 excerpt 不会命中、也就不会多塞对照
     if gls:
@@ -1069,17 +1083,8 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
     if not summary:
         summary = _local_summary(blocks, limit)
         log_warning("[摘要] API 没给出可用摘要，改用正文截取（%d 字）: %s", len(summary), summary)
-        return summary
-    candidate = _clean_summary(review_translation(
-        summary,
-        source_text=user_content,
-        label="摘要",
-        config=cfg,
-        glossary=gls,
-    ))
-    # 先清洗再判断回退：评审只返回「摘要：」这类会被清空的包装时，
-    # 不能把已经生成的有效摘要覆盖成空串
-    summary = candidate or summary
+        return finalize_summary(summary)
+    summary = finalize_summary(summary)
     if len(summary) > limit:
         # 不裁：超上限的摘要照样整条用，只是预览里会被平台从中间截断
         log_info("[摘要] 比参考上限 %d 字长（实际 %d 字），按原样使用", limit, len(summary))
