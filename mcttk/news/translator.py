@@ -486,12 +486,132 @@ def _item_translate_idx(item: dict) -> int:
     return -1
 
 
+_BATCH_TRANSLATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "translations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "translated_text": {"type": "string"}
+                },
+                "required": ["id", "translated_text"],
+                "additionalProperties": False
+            }
+        }
+    },
+    "required": ["translations"],
+    "additionalProperties": False
+}
+
+
+def _review_roles(cfg: dict) -> dict | None:
+    """review 模式返回解析后的角色；only 模式或配置错误返回 None。"""
+    try:
+        roles = resolve_translation_roles(cfg)
+    except TranslationConfigError as e:
+        log_warning("[评审] 翻译配置错误，跳过评审: %s", e)
+        return None
+    return roles if roles["mode"] == "review" else None
+
+
+def _review_once(review_items, provider, cfg, gls, label):
+    """调用一个评审 provider 润色一批条目，返回 {idx: 润色后译文}。"""
+    system_prompt = str((cfg.get("prompts") or {}).get("translate_review_system") or "").strip()
+    if not system_prompt:
+        log_warning("[评审] 未配置 prompts.translate_review_system，跳过 %s", label)
+        return {}
+    if gls:
+        texts = []
+        for item in review_items:
+            for field in ("source_text", "translated_text"):
+                value = str(item.get(field) or "").strip()
+                if value:
+                    texts.append(value)
+        if texts:
+            system_prompt += build_glossary_prompt_for(texts, gls, label=label)
+    try:
+        raw = translate_text(
+            json.dumps(review_items, ensure_ascii=False, indent=0),
+            system_prompt=system_prompt,
+            use_glossary=False,
+            config=cfg,
+            response_schema=_BATCH_TRANSLATION_SCHEMA,
+            provider=provider,
+        )
+        if not raw:
+            return {}
+        return _parse_batch_translation(raw, review_items, allow_line_fallback=False)
+    except Exception as e:  # noqa: BLE001 - 评审失败必须回退到上一版，不能影响主翻译结果
+        log_warning("[评审] %s 调用失败，保留上一版: %s", label, e)
+        return {}
+
+
+def _apply_review_chain(review_items, roles, cfg, gls, label):
+    """按 reviewers 顺序跑 review_rounds 轮评审；失败或缺失条目保留上一版。"""
+    current = [
+        {
+            "id": str(item["id"]),
+            "source_text": str(item.get("source_text") or ""),
+            "translated_text": str(item.get("translated_text") or ""),
+        }
+        for item in review_items
+    ]
+    for round_index in range(1, roles["rounds"] + 1):
+        for provider in roles["reviewers"]:
+            active = [
+                item for item in current
+                if str(item.get("translated_text") or "").strip()
+            ]
+            if not active:
+                return current
+            stage_label = f"{label} 第 {round_index} 轮 {provider['id']}"
+            updated = _review_once(active, provider, cfg, gls, stage_label)
+            if not updated:
+                log_warning("[评审] %s 未产出有效润色，保留上一版", stage_label)
+                continue
+            changed = 0
+            for idx, text in updated.items():
+                if 0 <= idx < len(active):
+                    active[idx]["translated_text"] = text
+                    changed += 1
+            missing = len(active) - changed
+            log_info(
+                "[评审] %s 完成：%d/%d 项%s",
+                stage_label, changed, len(active),
+                f"，{missing} 项保留上一版" if missing else "",
+            )
+    return current
+
+
+def review_translation(text, source_text="", label="译文", config=None, glossary=None):
+    """对一段已完成的主翻译结果执行评审链；only 模式或评审失败时原样返回。"""
+    if not text:
+        return text
+    cfg = config or _get_cfg()
+    gls = glossary if glossary is not None else _get_glossary()
+    roles = _review_roles(cfg)
+    if roles is None:
+        return text
+    items = [{
+        "id": "t0000",
+        "source_text": str(source_text or ""),
+        "translated_text": str(text),
+    }]
+    reviewed = _apply_review_chain(items, roles, cfg, gls, label)
+    polished = str(reviewed[0].get("translated_text") or "").strip()
+    return polished or text
+
+
 def translate_blocks(blocks: list, config=None, glossary=None) -> list:
     """批量翻译内容块"""
     if not blocks:
         return blocks
     cfg = config or _get_cfg()
     gls = glossary if glossary is not None else _get_glossary()
+    review_roles = _review_roles(cfg)
 
     for block in blocks:
         if block.get("type") == "pre":
@@ -538,33 +658,12 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
              len(items_to_translate), len(batches), max(1, max_workers),
              batch_max_chars, batch_max_items)
 
-    # blocks 翻译的 JSON Schema（结构固定，可适配任意批次）
-    blocks_schema = {
-        "type": "object",
-        "properties": {
-            "translations": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string"},
-                        "translated_text": {"type": "string"}
-                    },
-                    "required": ["id", "translated_text"],
-                    "additionalProperties": False
-                }
-            }
-        },
-        "required": ["translations"],
-        "additionalProperties": False
-    }
-
     def run_batch(batch, batch_system_prompt, allow_line_fallback=True):
         """发一批给模型并解析返回，失败返回 {}"""
         translated_result = translate_text(
             json.dumps(batch, ensure_ascii=False, indent=0),
             system_prompt=batch_system_prompt, use_glossary=False, config=cfg,
-            response_schema=blocks_schema
+            response_schema=_BATCH_TRANSLATION_SCHEMA
         )
         if not translated_result:
             return {}
@@ -614,6 +713,25 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
     def translate_batch(batch_index, batch):
         batch_started = time.monotonic()
         batch_translations = translate_items(batch, f"批次 {batch_index + 1}")
+        if batch_translations and review_roles is not None:
+            review_items = []
+            for item in batch:
+                idx = _item_translate_idx(item)
+                if idx not in batch_translations:
+                    continue
+                review_items.append({
+                    "id": str(item["id"]),
+                    "source_text": str(item.get("text") or ""),
+                    "translated_text": batch_translations[idx],
+                })
+            reviewed = _apply_review_chain(
+                review_items, review_roles, cfg, gls, f"批次 {batch_index + 1}",
+            )
+            for item in reviewed:
+                idx = _item_translate_idx(item)
+                text = str(item.get("translated_text") or "").strip()
+                if idx >= 0 and text:
+                    batch_translations[idx] = text
         if batch_translations:
             log_info("[翻译] 批次 %d/%d 完成: %d/%d 项，用时 %s",
                      batch_index + 1, len(batches), len(batch_translations), len(batch),
