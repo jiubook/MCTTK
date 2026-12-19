@@ -641,6 +641,23 @@ class TestSummaryReview:
 
         assert out == "摘要初稿"
 
+    def test_summary_review_cleaned_empty_keeps_generated_summary(self, monkeypatch):
+        def fake_translate(text, **kwargs):
+            if kwargs.get("provider") is None:
+                return "摘要初稿"
+            items = json.loads(text)
+            return _batch_response(items, lambda item: "摘要：")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": "正文内容"}],
+            config=self._summary_cfg(),
+            glossary={},
+        )
+
+        assert out == "摘要初稿"
+
     def test_only_mode_summary_has_no_review_call(self, monkeypatch):
         providers = []
 

@@ -1070,13 +1070,16 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
         summary = _local_summary(blocks, limit)
         log_warning("[摘要] API 没给出可用摘要，改用正文截取（%d 字）: %s", len(summary), summary)
         return summary
-    summary = _clean_summary(review_translation(
+    candidate = _clean_summary(review_translation(
         summary,
         source_text=user_content,
         label="摘要",
         config=cfg,
         glossary=gls,
-    ) or summary)
+    ))
+    # 先清洗再判断回退：评审只返回「摘要：」这类会被清空的包装时，
+    # 不能把已经生成的有效摘要覆盖成空串
+    summary = candidate or summary
     if len(summary) > limit:
         # 不裁：超上限的摘要照样整条用，只是预览里会被平台从中间截断
         log_info("[摘要] 比参考上限 %d 字长（实际 %d 字），按原样使用", limit, len(summary))
