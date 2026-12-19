@@ -399,6 +399,80 @@ class TestReviewTranslation:
         assert calls == []
 
 
+class TestReviewAndGlossaryRepair:
+    def _glossary_cfg(self):
+        cfg = _cfg()
+        cfg["glossary"] = {"verify": True, "verify_max_rounds": 1, "verify_max_items": 20}
+        return cfg
+
+    def _glossary(self):
+        return {
+            "terms": {"Creeper": "苦力怕"},
+            "release_names": {},
+            "soft": {},
+            "soft_strict": {},
+            "ambiguous": {},
+            "placeholders": {},
+        }
+
+    def test_glossary_repair_candidate_is_reviewed_before_apply(self, monkeypatch):
+        review_calls = []
+        repair_calls = []
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            provider = kwargs.get("provider")
+            system_prompt = kwargs.get("system_prompt") or ""
+            if provider is None:
+                if "漏用了指定译名" in system_prompt:
+                    repair_calls.append(1)
+                    return _batch_response(items, lambda item: "主译补译 苦力怕")
+                return _batch_response(items, lambda item: "主译初稿")
+            review_calls.append(provider["id"])
+            if len(review_calls) == 1:
+                return _batch_response(items, lambda item: "评审初稿")
+            return _batch_response(items, lambda item: "评审补译 苦力怕")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(
+            _blocks(["Creeper appears"]),
+            config=self._glossary_cfg(),
+            glossary=self._glossary(),
+        )
+
+        assert repair_calls == [1]
+        assert review_calls == ["api2", "api2"]
+        assert blocks[0]["translated_text"] == "评审补译 苦力怕"
+
+    def test_failed_review_discards_unreviewed_repair_candidate(self, monkeypatch):
+        review_calls = []
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            provider = kwargs.get("provider")
+            system_prompt = kwargs.get("system_prompt") or ""
+            if provider is None:
+                if "漏用了指定译名" in system_prompt:
+                    return _batch_response(items, lambda item: "主译补译 苦力怕")
+                return _batch_response(items, lambda item: "主译初稿")
+            review_calls.append(provider["id"])
+            if len(review_calls) == 1:
+                return _batch_response(items, lambda item: "评审初稿")
+            return None
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(
+            _blocks(["Creeper appears"]),
+            config=self._glossary_cfg(),
+            glossary=self._glossary(),
+        )
+
+        assert review_calls == ["api2", "api2"]
+        assert blocks[0]["translated_text"] == "评审初稿"
+
+
 class TestTitleReviewHook:
     def _capture_review(self, monkeypatch, owner):
         captured = {}

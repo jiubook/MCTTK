@@ -549,8 +549,8 @@ def _review_once(review_items, provider, cfg, gls, label):
         return {}
 
 
-def _apply_review_chain(review_items, roles, cfg, gls, label):
-    """按 reviewers 顺序跑 review_rounds 轮评审；失败或缺失条目保留上一版。"""
+def _run_review_chain(review_items, roles, cfg, gls, label):
+    """按 reviewers 顺序跑 review_rounds 轮评审，返回 (当前条目, 至少被评审过一次的 idx)。"""
     current = [
         {
             "id": str(item["id"]),
@@ -559,6 +559,7 @@ def _apply_review_chain(review_items, roles, cfg, gls, label):
         }
         for item in review_items
     ]
+    reviewed_ids: set[int] = set()
     for round_index in range(1, roles["rounds"] + 1):
         for provider in roles["reviewers"]:
             active = [
@@ -566,7 +567,7 @@ def _apply_review_chain(review_items, roles, cfg, gls, label):
                 if str(item.get("translated_text") or "").strip()
             ]
             if not active:
-                return current
+                return current, reviewed_ids
             stage_label = f"{label} 第 {round_index} 轮 {provider['id']}"
             updated = _review_once(active, provider, cfg, gls, stage_label)
             if not updated:
@@ -581,6 +582,7 @@ def _apply_review_chain(review_items, roles, cfg, gls, label):
                 target = active_by_idx.get(idx)
                 if target is not None:
                     target["translated_text"] = text
+                    reviewed_ids.add(idx)
                     changed += 1
             missing = len(active) - changed
             log_info(
@@ -588,6 +590,12 @@ def _apply_review_chain(review_items, roles, cfg, gls, label):
                 stage_label, changed, len(active),
                 f"，{missing} 项保留上一版" if missing else "",
             )
+    return current, reviewed_ids
+
+
+def _apply_review_chain(review_items, roles, cfg, gls, label):
+    """按 reviewers 顺序跑 review_rounds 轮评审；失败或缺失条目保留上一版。"""
+    current, _ = _run_review_chain(review_items, roles, cfg, gls, label)
     return current
 
 
@@ -773,7 +781,35 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
 
     def run_repair_batch(batch, batch_system_prompt):
         # 补译只认结构化结果：按行对齐的回退会把解释性文字当成译文
-        return run_batch(batch, batch_system_prompt, allow_line_fallback=False)
+        fixed = run_batch(batch, batch_system_prompt, allow_line_fallback=False)
+        if not fixed or review_roles is None:
+            return fixed
+        # 术语补译的候选也必须经过评审；评审失败的候选不采用，
+        # 以免主 provider 的补译覆盖掉上一版已经评审过的译文。
+        try:
+            review_items = []
+            for item in batch:
+                idx = _item_translate_idx(item)
+                if idx not in fixed:
+                    continue
+                review_items.append({
+                    "id": str(item["id"]),
+                    "source_text": str(item.get("text") or ""),
+                    "translated_text": fixed[idx],
+                })
+            reviewed, reviewed_ids = _run_review_chain(
+                review_items, review_roles, cfg, gls, "词汇表补译",
+            )
+            result = {}
+            for item in reviewed:
+                idx = _item_translate_idx(item)
+                text = str(item.get("translated_text") or "").strip()
+                if idx in reviewed_ids and text:
+                    result[idx] = text
+            return result
+        except Exception as e:  # noqa: BLE001 - 评审异常时放弃补译候选，保留上一版
+            log_warning("[评审] 词汇表补译评审异常，保留上一版: %s", e)
+            return {}
 
     if gls and gls_cfg.get("verify", True) and translate_idx_to_translation:
         translate_idx_to_translation = repair_glossary_misses(
