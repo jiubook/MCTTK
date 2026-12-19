@@ -580,7 +580,7 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
 
 
 def _review_once(review_items, provider, cfg, gls, label):
-    """调用一个评审 provider 润色一批条目，返回 {idx: 润色后译文}。"""
+    """调用一个评审 provider 润色一批条目，返回 {原始 id: 润色后译文}。"""
     try:
         system_prompt = str((cfg.get("prompts") or {}).get("translate_review_system") or "").strip()
         if not system_prompt:
