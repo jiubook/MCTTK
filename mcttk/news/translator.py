@@ -357,7 +357,7 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
         use_glossary: 是否使用词汇表动态添加术语对照（默认 True）
         config: 配置字典，None 时使用模块级 CFG
         glossary: 词汇表字典，None 时使用模块级 GLOSSARY
-        response_schema: JSON Schema dict，传入且 openai_compat.json_schema 为真时
+        response_schema: JSON Schema dict，传入且所用 provider 的 json_schema 为真时
             启用结构化输出，强制模型返回符合该 schema 的 JSON
         provider: 已解析的 provider 配置；None 时按 only/review 配置取主翻译 provider
     """
