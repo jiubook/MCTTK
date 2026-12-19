@@ -519,20 +519,20 @@ def _review_roles(cfg: dict) -> dict | None:
 
 def _review_once(review_items, provider, cfg, gls, label):
     """调用一个评审 provider 润色一批条目，返回 {idx: 润色后译文}。"""
-    system_prompt = str((cfg.get("prompts") or {}).get("translate_review_system") or "").strip()
-    if not system_prompt:
-        log_warning("[评审] 未配置 prompts.translate_review_system，跳过 %s", label)
-        return {}
-    if gls:
-        texts = []
-        for item in review_items:
-            for field in ("source_text", "translated_text"):
-                value = str(item.get(field) or "").strip()
-                if value:
-                    texts.append(value)
-        if texts:
-            system_prompt += build_glossary_prompt_for(texts, gls, label=label)
     try:
+        system_prompt = str((cfg.get("prompts") or {}).get("translate_review_system") or "").strip()
+        if not system_prompt:
+            log_warning("[评审] 未配置 prompts.translate_review_system，跳过 %s", label)
+            return {}
+        if gls:
+            texts = []
+            for item in review_items:
+                for field in ("source_text", "translated_text"):
+                    value = str(item.get(field) or "").strip()
+                    if value:
+                        texts.append(value)
+            if texts:
+                system_prompt += build_glossary_prompt_for(texts, gls, label=label)
         raw = translate_text(
             json.dumps(review_items, ensure_ascii=False, indent=0),
             system_prompt=system_prompt,
@@ -572,10 +572,15 @@ def _apply_review_chain(review_items, roles, cfg, gls, label):
             if not updated:
                 log_warning("[评审] %s 未产出有效润色，保留上一版", stage_label)
                 continue
+            active_by_idx = {
+                _item_translate_idx(item): item
+                for item in active
+            }
             changed = 0
             for idx, text in updated.items():
-                if 0 <= idx < len(active):
-                    active[idx]["translated_text"] = text
+                target = active_by_idx.get(idx)
+                if target is not None:
+                    target["translated_text"] = text
                     changed += 1
             missing = len(active) - changed
             log_info(
@@ -600,7 +605,11 @@ def review_translation(text, source_text="", label="译文", config=None, glossa
         "source_text": str(source_text or ""),
         "translated_text": str(text),
     }]
-    reviewed = _apply_review_chain(items, roles, cfg, gls, label)
+    try:
+        reviewed = _apply_review_chain(items, roles, cfg, gls, label)
+    except Exception as e:  # noqa: BLE001 - 评审异常不能影响已完成的主翻译
+        log_warning("[评审] %s 评审异常，保留上一版: %s", label, e)
+        return text
     polished = str(reviewed[0].get("translated_text") or "").strip()
     return polished or text
 
@@ -714,24 +723,27 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
         batch_started = time.monotonic()
         batch_translations = translate_items(batch, f"批次 {batch_index + 1}")
         if batch_translations and review_roles is not None:
-            review_items = []
-            for item in batch:
-                idx = _item_translate_idx(item)
-                if idx not in batch_translations:
-                    continue
-                review_items.append({
-                    "id": str(item["id"]),
-                    "source_text": str(item.get("text") or ""),
-                    "translated_text": batch_translations[idx],
-                })
-            reviewed = _apply_review_chain(
-                review_items, review_roles, cfg, gls, f"批次 {batch_index + 1}",
-            )
-            for item in reviewed:
-                idx = _item_translate_idx(item)
-                text = str(item.get("translated_text") or "").strip()
-                if idx >= 0 and text:
-                    batch_translations[idx] = text
+            try:
+                review_items = []
+                for item in batch:
+                    idx = _item_translate_idx(item)
+                    if idx not in batch_translations:
+                        continue
+                    review_items.append({
+                        "id": str(item["id"]),
+                        "source_text": str(item.get("text") or ""),
+                        "translated_text": batch_translations[idx],
+                    })
+                reviewed = _apply_review_chain(
+                    review_items, review_roles, cfg, gls, f"批次 {batch_index + 1}",
+                )
+                for item in reviewed:
+                    idx = _item_translate_idx(item)
+                    text = str(item.get("translated_text") or "").strip()
+                    if idx >= 0 and text:
+                        batch_translations[idx] = text
+            except Exception as e:  # noqa: BLE001 - 评审异常必须保留主翻译结果
+                log_warning("[评审] 批次 %d 评审异常，保留主翻译: %s", batch_index + 1, e)
         if batch_translations:
             log_info("[翻译] 批次 %d/%d 完成: %d/%d 项，用时 %s",
                      batch_index + 1, len(batches), len(batch_translations), len(batch),

@@ -287,6 +287,66 @@ class TestReviewFailureFallback:
         assert calls == ["api2", "api3"]
         assert blocks[0]["translated_text"] == "api3润色"
 
+    def test_review_update_uses_item_id_when_main_has_gaps(self, monkeypatch):
+        """主翻译缺中间一条时，评审返回的 idx 不能按压缩后的列表位置落盘。"""
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            if kwargs.get("provider") is None:
+                ids = {item["id"] for item in items}
+                if {"t0000", "t0002"} <= ids:
+                    return json.dumps({
+                        "translations": [
+                            {"id": "t0000", "translated_text": "主译-0"},
+                            {"id": "t0002", "translated_text": "主译-2"},
+                        ],
+                    }, ensure_ascii=False)
+                return json.dumps({"translations": []})
+            return json.dumps({
+                "translations": [
+                    {"id": "t0002", "translated_text": "润色-2"},
+                ],
+            }, ensure_ascii=False)
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(
+            _blocks(["a", "b", "c"]), config=_cfg(), glossary={},
+        )
+
+        assert blocks[0]["translated_text"] == "主译-0"
+        assert blocks[1].get("translated_text") is None
+        assert blocks[2]["translated_text"] == "润色-2"
+
+    def test_review_does_not_write_to_neighbouring_item(self, monkeypatch):
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            if kwargs.get("provider") is None:
+                ids = {item["id"] for item in items}
+                if {"t0001", "t0002"} <= ids:
+                    return json.dumps({
+                        "translations": [
+                            {"id": "t0001", "translated_text": "主译-1"},
+                            {"id": "t0002", "translated_text": "主译-2"},
+                        ],
+                    }, ensure_ascii=False)
+                return json.dumps({"translations": []})
+            return json.dumps({
+                "translations": [
+                    {"id": "t0001", "translated_text": "润色-1"},
+                ],
+            }, ensure_ascii=False)
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(
+            _blocks(["a", "b", "c"]), config=_cfg(), glossary={},
+        )
+
+        assert blocks[0].get("translated_text") is None
+        assert blocks[1]["translated_text"] == "润色-1"
+        assert blocks[2]["translated_text"] == "主译-2"
+
 
 class TestReviewTranslation:
     def test_only_mode_returns_original_without_api_call(self, monkeypatch):
