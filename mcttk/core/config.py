@@ -351,12 +351,15 @@ def load_config(config_path: str = None) -> dict:
     else:
         log_info(f"[配置] 配置文件不存在: {config_path}")
 
-    # 环境变量覆盖 API Key
-    env_var = config.get("openai_compat", {}).get("api_key_env", "OPENAI_API_KEY")
-    if env_var:
-        env_key = os.getenv(env_var)
-        if env_key:
-            config["openai_compat"]["api_key"] = env_key
+    # 环境变量覆盖 API Key；openai_compat 允许被显式设为 null（只用新 provider 表时），
+    # 非对象值不能在启动阶段抛 AttributeError
+    legacy = config.get("openai_compat")
+    if isinstance(legacy, dict):
+        env_var = legacy.get("api_key_env", "OPENAI_API_KEY")
+        if isinstance(env_var, str) and env_var.strip():
+            env_key = os.getenv(env_var.strip())
+            if env_key:
+                legacy["api_key"] = env_key
 
     # 多 provider 时每个 provider 可以指定自己的环境变量；
     # 这里只覆盖显式配置了 api_key_env 的条目，避免把 OPENAI_API_KEY 误套给其它 provider
@@ -366,9 +369,9 @@ def load_config(config_path: str = None) -> dict:
             if not isinstance(entry, dict):
                 continue
             provider_env = entry.get("api_key_env")
-            if not provider_env:
+            if not isinstance(provider_env, str) or not provider_env.strip():
                 continue
-            provider_key = os.getenv(provider_env)
+            provider_key = os.getenv(provider_env.strip())
             if provider_key:
                 entry["api_key"] = provider_key
 
@@ -433,12 +436,17 @@ def _normalize_provider(provider_id: str, entry: dict, *, legacy: bool) -> dict:
     if not isinstance(entry, dict):
         raise TranslationConfigError(f"翻译 provider「{provider_id}」必须是对象")
     source = {**DEFAULT_CONFIG["openai_compat"], **entry} if legacy else entry
+    api_key_env = source.get("api_key_env")
+    if api_key_env is not None and not isinstance(api_key_env, str):
+        raise TranslationConfigError(
+            f"翻译 provider「{provider_id}」的 api_key_env 必须是字符串"
+        )
     return {
         "id": provider_id,
         "host": str(source.get("host") or "").strip(),
         "endpoint": str(source.get("endpoint") or "").strip() or "/v1/chat/completions",
-        "api_key": str(source.get("api_key") or ""),
-        "api_key_env": str(source.get("api_key_env") or "").strip(),
+        "api_key": str(source.get("api_key") or "").strip(),
+        "api_key_env": (api_key_env or "").strip(),
         "model": str(source.get("model") or "").strip(),
         "json_schema": source.get("json_schema", True),
         "max_tokens": source.get("max_tokens", 10000),
@@ -573,7 +581,7 @@ def validate_translation_config(cfg: dict | None) -> dict:
         missing = []
         if not provider["host"] or "example" in provider["host"]:
             missing.append("host")
-        if not provider["api_key"] or "********" in provider["api_key"]:
+        if not provider["api_key"].strip() or "********" in provider["api_key"]:
             missing.append("api_key")
         if not provider["model"] or "your-" in provider["model"]:
             missing.append("model")

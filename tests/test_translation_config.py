@@ -171,6 +171,13 @@ class TestConfigValidation:
         with pytest.raises(TranslationConfigError, match="api1"):
             validate_translation_config(cfg)
 
+    def test_whitespace_provider_key_is_reported(self):
+        cfg = _cfg(selected="api1")
+        cfg["translation_providers"]["api1"]["api_key"] = "   "
+
+        with pytest.raises(TranslationConfigError, match="api_key"):
+            validate_translation_config(cfg)
+
     def test_unused_provider_is_not_validated(self):
         cfg = _cfg(selected="api1")
         cfg["translation_providers"]["api2"]["api_key"] = ""
@@ -198,6 +205,13 @@ class TestConfigValidation:
         cfg["translation_providers"]["api1"]["model"] = "your-model"
 
         with pytest.raises(TranslationConfigError, match="model"):
+            validate_translation_config(cfg)
+
+    def test_non_string_api_key_env_is_reported_as_config_error(self):
+        cfg = _cfg(selected="api1")
+        cfg["translation_providers"]["api1"]["api_key_env"] = 123
+
+        with pytest.raises(TranslationConfigError, match="api_key_env"):
             validate_translation_config(cfg)
 
 
@@ -234,3 +248,30 @@ class TestProviderEnvOverride:
         cfg = load_config(str(path))
 
         assert cfg["translation_providers"]["api1"]["api_key"] == "config-key"
+
+    def test_null_openai_compat_does_not_crash_load(self, tmp_path):
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({
+            "openai_compat": None,
+            "translation_providers": {
+                "api1": {"host": "api1.test", "model": "m1", "api_key": "key-one"},
+            },
+        }), encoding="utf-8")
+
+        cfg = load_config(str(path))
+
+        assert cfg["translation_providers"]["api1"]["api_key"] == "key-one"
+
+    def test_non_string_api_key_env_does_not_crash_load(self, tmp_path, monkeypatch):
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({
+            "translation_providers": {
+                "api1": {"host": "api1.test", "model": "m1", "api_key_env": 123},
+            },
+        }), encoding="utf-8")
+        monkeypatch.setenv("OPENAI_API_KEY", "legacy-env-key")
+
+        cfg = load_config(str(path))
+
+        with pytest.raises(TranslationConfigError, match="api_key_env"):
+            validate_translation_config(cfg)
