@@ -142,9 +142,20 @@ def _salvage_translation_items(raw: str) -> list[dict]:
     return salvaged
 
 
-# 记录服务端拒绝过的 response_format（host, model, 类型），
-# 避免同一个模型在本次运行里每次调用都白白撞一次 400。
+# 记录服务端拒绝过的 response_format（host, endpoint, model, 类型），
+# 避免同一个端点上的模型在本次运行里每次调用都白白撞一次 400；
+# 不同端点可能能力不同，必须按实际请求目标隔离判断。
 _REJECTED_RESPONSE_FORMATS = set()
+
+
+def _rejected_format_key(provider, format_type):
+    """结构化输出降级判定按请求目标隔离：同一 host+model 的不同 endpoint 互不影响。"""
+    return (
+        str(provider.get("host", "")),
+        str(provider.get("endpoint", "")),
+        str(provider.get("model", "")),
+        format_type,
+    )
 
 
 def _response_format_candidates(provider, response_schema):
@@ -157,8 +168,6 @@ def _response_format_candidates(provider, response_schema):
     if not response_schema or not provider.get("json_schema", True):
         return [None]
 
-    host = str(provider.get("host", ""))
-    model = str(provider.get("model", ""))
     candidates = [
         {
             "type": "json_schema",
@@ -173,7 +182,7 @@ def _response_format_candidates(provider, response_schema):
     ]
     return [
         fmt for fmt in candidates
-        if fmt is None or (host, model, fmt["type"]) not in _REJECTED_RESPONSE_FORMATS
+        if fmt is None or _rejected_format_key(provider, fmt["type"]) not in _REJECTED_RESPONSE_FORMATS
     ]
 
 
@@ -301,7 +310,7 @@ def _call_provider(provider, cfg, text, system_prompt, response_schema=None):
             )
             # 服务端不支持该结构化输出方式时立即降级，不占用重试次数
             if current_format and _is_response_format_rejected(response):
-                _REJECTED_RESPONSE_FORMATS.add((host, model, current_format["type"]))
+                _REJECTED_RESPONSE_FORMATS.add(_rejected_format_key(provider, current_format["type"]))
                 log_warning("[翻译] 服务端不支持 response_format=%s，降级重试: %s",
                             current_format['type'], _short_error(response))
                 format_index += 1

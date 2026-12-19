@@ -162,6 +162,34 @@ class TestResponseFormatFallback:
         # 第二次调用不再白白撞一次 json_schema 的 400
         assert payloads[0]["response_format"] == {"type": "json_object"}
 
+    def test_rejection_is_isolated_by_endpoint(self, monkeypatch):
+        def provider(endpoint):
+            return {
+                "id": "same-model",
+                "host": "api.fake-host.test",
+                "endpoint": endpoint,
+                "api_key": "sk-test",
+                "model": "test-model",
+                "json_schema": True,
+                "max_tokens": 100,
+                "timeout": 10,
+            }
+
+        _install_responses(monkeypatch, [_bad_request(JSON_SCHEMA_400), _ok("{}")])
+        translator.translate_text(
+            "hello", config=_cfg(), glossary={}, use_glossary=False,
+            response_schema=SCHEMA, provider=provider("/v1/chat/completions"),
+        )
+
+        payloads = _install_responses(monkeypatch, [_ok("{}")])
+        translator.translate_text(
+            "hello", config=_cfg(), glossary={}, use_glossary=False,
+            response_schema=SCHEMA, provider=provider("/v2/chat/completions"),
+        )
+
+        # 一个端点拒绝 json_schema 不能让同 host+model 的另一个端点跟着降级
+        assert payloads[0]["response_format"]["type"] == "json_schema"
+
     def test_other_400_is_not_treated_as_format_rejection(self, monkeypatch, capsys):
         error = "Authentication Fails, Your api key is invalid"
         payloads = _install_responses(
