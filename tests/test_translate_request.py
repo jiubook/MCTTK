@@ -11,6 +11,7 @@ import pytest
 import requests
 
 import mcttk.news.translator as translator
+from mcttk.core.config import resolve_translation_roles
 
 
 def _cfg(**overrides):
@@ -242,3 +243,59 @@ class TestTlsVerify:
 
     def test_verify_ssl_false_still_opts_out(self, monkeypatch):
         assert self._captured_verify(monkeypatch, {"verify_ssl": False}) is False
+
+
+class TestProviderRouting:
+    def _multi_cfg(self):
+        provider = {
+            "host": "api.fake-host.test",
+            "endpoint": "/v1/chat/completions",
+            "api_key": "sk-test",
+            "model": "test-model",
+            "json_schema": True,
+            "max_tokens": 100,
+            "timeout": 10,
+        }
+        cfg = _cfg()
+        cfg["translation"] = {"mode": "review", "main": "api1", "reviewers": ["api2"]}
+        cfg["translation_providers"] = {
+            "api1": {**provider, "host": "api1.fake-host.test", "model": "model-1"},
+            "api2": {**provider, "host": "api2.fake-host.test", "model": "model-2"},
+        }
+        return cfg
+
+    def test_default_provider_is_main_in_review_mode(self, monkeypatch):
+        captured = []
+
+        def fake_post(url, json=None, headers=None, **kwargs):
+            captured.append((url, json, headers))
+            return _ok("{}")
+
+        monkeypatch.setattr(translator.requests, "post", fake_post)
+        cfg = self._multi_cfg()
+
+        translator.translate_text("hello", config=cfg, glossary={}, use_glossary=False)
+
+        url, payload, headers = captured[0]
+        assert url == "https://api1.fake-host.test/v1/chat/completions"
+        assert payload["model"] == "model-1"
+        assert headers["Authorization"] == "Bearer sk-test"
+
+    def test_reviewer_provider_uses_its_own_endpoint(self, monkeypatch):
+        captured = []
+
+        def fake_post(url, json=None, headers=None, **kwargs):
+            captured.append((url, json))
+            return _ok("{}")
+
+        monkeypatch.setattr(translator.requests, "post", fake_post)
+        cfg = self._multi_cfg()
+        reviewer = resolve_translation_roles(cfg)["reviewers"][0]
+
+        translator.translate_text(
+            "hello", config=cfg, glossary={}, use_glossary=False, provider=reviewer,
+        )
+
+        url, payload = captured[0]
+        assert url == "https://api2.fake-host.test/v1/chat/completions"
+        assert payload["model"] == "model-2"

@@ -8,7 +8,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
-from mcttk.core.config import _get_cfg, config_int
+from mcttk.core.config import (
+    TranslationConfigError,
+    _get_cfg,
+    config_int,
+    resolve_translation_roles,
+)
 from mcttk.core.glossary import (
     _get_glossary,
     build_glossary_prompt_for,
@@ -142,19 +147,18 @@ def _salvage_translation_items(raw: str) -> list[dict]:
 _REJECTED_RESPONSE_FORMATS = set()
 
 
-def _response_format_candidates(cfg, response_schema):
+def _response_format_candidates(provider, response_schema):
     """按服务端能力从强到弱排列本次请求可用的 response_format。
 
     不同 OpenAI 兼容服务端的结构化输出能力不同：有的支持完整的 json_schema，
     DeepSeek 只支持 {"type": "json_object"}，还有的服务端两者都不支持。
     候选末尾的 None 表示完全不传 response_format，退回用提示词约束 JSON。
     """
-    oc = cfg.get("openai_compat", {})
-    if not response_schema or not oc.get("json_schema", True):
+    if not response_schema or not provider.get("json_schema", True):
         return [None]
 
-    host = str(oc.get("host", ""))
-    model = str(oc.get("model", ""))
+    host = str(provider.get("host", ""))
+    model = str(provider.get("model", ""))
     candidates = [
         {
             "type": "json_schema",
@@ -225,39 +229,20 @@ def _is_response_format_rejected(response):
     return "response_format" in body or "json_schema" in body or "json schema" in body
 
 
-def translate_text(text, system_prompt=None, use_glossary=True, config=None, glossary=None,
-                   response_schema=None):
-    """
-    调用 OpenAI 兼容 API 翻译文本（支持自动重试）
-
-    Args:
-        text: 待翻译的文本
-        system_prompt: 系统提示词（可选）
-        use_glossary: 是否使用词汇表动态添加术语对照（默认 True）
-        config: 配置字典，None 时使用模块级 CFG
-        glossary: 词汇表字典，None 时使用模块级 GLOSSARY
-        response_schema: JSON Schema dict，传入且 openai_compat.json_schema 为真时
-            启用结构化输出，强制模型返回符合该 schema 的 JSON
-    """
-    cfg = config or _get_cfg()
-    gls = glossary if glossary is not None else _get_glossary()
-    system_prompt = system_prompt or cfg["prompts"]["translate_text_default"]
-
-    # 动态添加相关术语到提示词
-    if use_glossary and gls:
-        system_prompt = system_prompt + build_glossary_prompt_for(text, gls)
-
-    host = cfg["openai_compat"]["host"]
-    endpoint = cfg["openai_compat"]["endpoint"]
-    api_key = cfg["openai_compat"]["api_key"]
-    model = cfg["openai_compat"]["model"]
+def _call_provider(provider, cfg, text, system_prompt, response_schema=None):
+    """用指定 provider 发起一次翻译请求（内部含重试与结构化输出降级）。"""
+    provider_id = provider.get("id") or "openai_compat"
+    host = provider["host"]
+    endpoint = provider["endpoint"]
+    api_key = provider["api_key"]
+    model = provider["model"]
     max_tokens = config_int(
-        cfg["openai_compat"].get("max_tokens", 10000), 10000,
-        name="openai_compat.max_tokens", minimum=1,
+        provider.get("max_tokens", 10000), 10000,
+        name=f"{provider_id}.max_tokens", minimum=1,
     )
     timeout = config_int(
-        cfg["openai_compat"].get("timeout", 120), 120,
-        name="openai_compat.timeout", minimum=1,
+        provider.get("timeout", 120), 120,
+        name=f"{provider_id}.timeout", minimum=1,
     )
     # 翻译请求带着 bearer API key，这里的 verify 必须是 ca_bundle/verify_ssl 的统一判定，
     # 否则配了 ca_bundle 的 TLS 解密环境会在这一步直接证书报错
@@ -269,13 +254,13 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
     proxies = _make_proxies(cfg)
 
     if not api_key or "********" in api_key:
-        log_error("[翻译] 错误: 未配置 API Key")
+        log_error("[翻译] 错误: provider %s 未配置 API Key", provider_id)
         return None
     if not host or "example" in host:
-        log_error("[翻译] 错误: 未配置 API Host")
+        log_error("[翻译] 错误: provider %s 未配置 API Host", provider_id)
         return None
     if not model or "your-" in model:
-        log_error("[翻译] 错误: 未配置 Model")
+        log_error("[翻译] 错误: provider %s 未配置 Model", provider_id)
         return None
 
     api_url = f"https://{host}{endpoint}"
@@ -287,7 +272,7 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
     }
     # 结构化输出：仅在调用方提供 schema 且配置开启时使用。
     # 服务端不支持当前方式时按候选列表降级，见 _response_format_candidates。
-    format_candidates = _response_format_candidates(cfg, response_schema)
+    format_candidates = _response_format_candidates(provider, response_schema)
     format_index = 0
 
     retry_count = 0
@@ -307,8 +292,8 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
         try:
             if retry_count > 0:
                 log_warning(f"[翻译] 第 {retry_count} 次重试（共 {max_retries} 次）...")
-            log_debug("[翻译] 请求: model=%s host=%s 输入 %d 字符 提示词 %d 字符",
-                      model, host, len(text), len(system_prompt))
+            log_debug("[翻译] 请求: provider=%s model=%s host=%s 输入 %d 字符 提示词 %d 字符",
+                      provider_id, model, host, len(text), len(system_prompt))
             call_started = time.monotonic()
             response = requests.post(
                 api_url, json=payload, headers=headers,
@@ -326,8 +311,8 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
             choice = result["choices"][0]
             content = choice["message"]["content"]
             usage = result.get("usage") or {}
-            log_info("[翻译] API 调用完成: 输入 %d 字符 → 输出 %d 字符，用时 %s，tokens %s→%s",
-                     len(text), len(content or ""), elapsed_since(call_started),
+            log_info("[翻译] API 调用完成(%s): 输入 %d 字符 → 输出 %d 字符，用时 %s，tokens %s→%s",
+                     provider_id, len(text), len(content or ""), elapsed_since(call_started),
                      usage.get("prompt_tokens", "-"), usage.get("completion_tokens", "-"))
             if choice.get("finish_reason") == "length":
                 # 输出被 max_tokens 截断：调用方会靠拆分重试补救，这里只做提示
@@ -359,6 +344,38 @@ def translate_text(text, system_prompt=None, use_glossary=True, config=None, glo
     else:
         log_error("[翻译] 已重试 %d 次仍失败，跳过本次翻译（输入 %d 字符）", max_retries, len(text))
     return None
+
+
+def translate_text(text, system_prompt=None, use_glossary=True, config=None, glossary=None,
+                   response_schema=None, provider=None):
+    """
+    调用 OpenAI 兼容 API 翻译文本（支持自动重试）
+
+    Args:
+        text: 待翻译的文本
+        system_prompt: 系统提示词（可选）
+        use_glossary: 是否使用词汇表动态添加术语对照（默认 True）
+        config: 配置字典，None 时使用模块级 CFG
+        glossary: 词汇表字典，None 时使用模块级 GLOSSARY
+        response_schema: JSON Schema dict，传入且 openai_compat.json_schema 为真时
+            启用结构化输出，强制模型返回符合该 schema 的 JSON
+        provider: 已解析的 provider 配置；None 时按 only/review 配置取主翻译 provider
+    """
+    cfg = config or _get_cfg()
+    gls = glossary if glossary is not None else _get_glossary()
+    system_prompt = system_prompt or cfg["prompts"]["translate_text_default"]
+
+    # 动态添加相关术语到提示词
+    if use_glossary and gls:
+        system_prompt = system_prompt + build_glossary_prompt_for(text, gls)
+
+    if provider is None:
+        try:
+            provider = resolve_translation_roles(cfg)["main"]
+        except TranslationConfigError as e:
+            log_error("[翻译] 翻译配置错误: %s", e)
+            return None
+    return _call_provider(provider, cfg, text, system_prompt, response_schema)
 
 
 def _chunk_items_for_translation(items, max_chars=1000, max_items=10):
