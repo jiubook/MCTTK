@@ -575,6 +575,8 @@ def validate_translation_config(cfg: dict | None) -> dict:
             missing.append("host")
         if not provider["api_key"] or "********" in provider["api_key"]:
             missing.append("api_key")
+        if not provider["model"] or "your-" in provider["model"]:
+            missing.append("model")
         if missing:
             raise TranslationConfigError(
                 f"翻译 provider「{provider_id}」未配置 {' / '.join(missing)}"

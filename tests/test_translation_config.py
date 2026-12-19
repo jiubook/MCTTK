@@ -186,6 +186,20 @@ class TestConfigValidation:
         with pytest.raises(TranslationConfigError, match="host"):
             validate_translation_config(cfg)
 
+    def test_missing_model_is_reported(self):
+        cfg = _cfg(selected="api1")
+        cfg["translation_providers"]["api1"]["model"] = ""
+
+        with pytest.raises(TranslationConfigError, match="model"):
+            validate_translation_config(cfg)
+
+    def test_placeholder_model_is_rejected(self):
+        cfg = _cfg(selected="api1")
+        cfg["translation_providers"]["api1"]["model"] = "your-model"
+
+        with pytest.raises(TranslationConfigError, match="model"):
+            validate_translation_config(cfg)
+
 
 class TestProviderEnvOverride:
     def test_each_provider_reads_its_own_env_var(self, tmp_path, monkeypatch):
