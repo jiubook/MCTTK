@@ -2,6 +2,8 @@
 
 import json
 
+import mcttk.news.feedback as feedback
+import mcttk.news.scraper as scraper
 import mcttk.news.translator as translator
 from mcttk.news.translator import review_translation, translate_blocks
 
@@ -36,6 +38,7 @@ def _cfg(mode="review", main="api1", reviewers=("api2",), rounds=1):
         "prompts": {
             "translate_text_default": "翻译",
             "translate_blocks_system": "sys",
+            "translate_title_system": "翻译标题",
             "translate_review_system": "审校提示",
         },
         "concurrency": {
@@ -334,3 +337,71 @@ class TestReviewTranslation:
 
         assert review_translation("初稿", source_text="Draft", config=cfg) == "初稿"
         assert calls == []
+
+
+class TestTitleReviewHook:
+    def _capture_review(self, monkeypatch, owner):
+        captured = {}
+
+        def fake_review(text, **kwargs):
+            captured.update(text=text, **kwargs)
+            return "润色标题"
+
+        monkeypatch.setattr(owner, "review_translation", fake_review)
+        return captured
+
+    def _fake_blocks(self, blocks, **kwargs):
+        for block in blocks:
+            block["translated_text"] = "正文译文"
+
+    def test_scraper_reviews_title_before_body(self, monkeypatch):
+        article = {
+            "title": "Title",
+            "release_date": "",
+            "header_image_url": "",
+            "blocks": [{"type": "p", "source_text": "Hello", "translated_text": "", "meta": {}}],
+        }
+        monkeypatch.setattr(scraper, "parse_article_page", lambda *a, **k: article)
+        monkeypatch.setattr(scraper, "translate_text", lambda *a, **k: "标题初稿")
+        monkeypatch.setattr(scraper, "translate_blocks", self._fake_blocks)
+        monkeypatch.setattr(scraper, "summarize_translated", lambda *a, **k: "")
+        captured = self._capture_review(monkeypatch, scraper)
+
+        data = scraper.process_article(
+            {"url": "https://example.com/a", "title": "Title"}, config=_cfg(),
+        )
+
+        assert data["translated_title"] == "润色标题"
+        assert captured["text"] == "标题初稿"
+        assert captured["source_text"] == "Title"
+        assert captured["label"] == "标题"
+
+    def test_feedback_reviews_title(self, monkeypatch):
+        class FakeScraper:
+            def __init__(self, config):
+                self.config = config
+
+            def fetch_article_content(self, url):
+                return {"title": "Title", "content": "<p>Hello</p>", "posted_date": ""}
+
+        monkeypatch.setattr(feedback, "FeedbackScraper", FakeScraper)
+        monkeypatch.setattr(feedback, "translate_text", lambda *a, **k: "标题初稿")
+        monkeypatch.setattr(
+            feedback,
+            "convert_feedback_html_to_blocks",
+            lambda *a, **k: [{"type": "p", "source_text": "Hello", "translated_text": "", "meta": {}}],
+        )
+        monkeypatch.setattr(feedback, "translate_blocks", self._fake_blocks)
+        monkeypatch.setattr(feedback, "summarize_translated", lambda *a, **k: "")
+        captured = self._capture_review(monkeypatch, feedback)
+        config = _cfg()
+        config["feedback_site"] = {"base_url": "https://feedback.example"}
+
+        data = feedback.process_feedback_news(
+            {"url": "/a", "title": "feedback"}, config,
+        )
+
+        assert data["translated_title"] == "润色标题"
+        assert captured["text"] == "标题初稿"
+        assert captured["source_text"] == "Title"
+        assert captured["label"] == "标题"
