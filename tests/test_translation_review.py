@@ -190,16 +190,20 @@ class TestBodyReviewChain:
 
 class TestReviewFailureFallback:
     def test_empty_reviewer_response_keeps_main_translation(self, monkeypatch):
+        calls = []
+
         def fake_translate(text, **kwargs):
             items = json.loads(text)
             if kwargs.get("provider") is None:
                 return _batch_response(items, lambda item: "主译")
+            calls.append(kwargs["provider"]["id"])
             return ""
 
         monkeypatch.setattr(translator, "translate_text", fake_translate)
 
         blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
 
+        assert calls == ["api2"]
         assert blocks[0]["translated_text"] == "主译"
 
     def test_invalid_review_output_keeps_previous_version(self, monkeypatch, capsys):
@@ -282,10 +286,13 @@ class TestReviewFailureFallback:
         assert blocks[1]["translated_text"] == "主译-t0001"
 
     def test_wrong_or_empty_id_does_not_overwrite(self, monkeypatch):
+        calls = []
+
         def fake_translate(text, **kwargs):
             items = json.loads(text)
             if kwargs.get("provider") is None:
                 return _batch_response(items, lambda item: "主译")
+            calls.append(kwargs["provider"]["id"])
             return json.dumps({
                 "translations": [
                     {"id": "t9999", "translated_text": "不该采用"},
@@ -297,19 +304,24 @@ class TestReviewFailureFallback:
 
         blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
 
+        assert calls == ["api2"]
         assert blocks[0]["translated_text"] == "主译"
 
     def test_review_exception_keeps_previous_version(self, monkeypatch):
+        calls = []
+
         def fake_translate(text, **kwargs):
             items = json.loads(text)
             if kwargs.get("provider") is None:
                 return _batch_response(items, lambda item: "主译")
+            calls.append(kwargs["provider"]["id"])
             raise RuntimeError("review boom")
 
         monkeypatch.setattr(translator, "translate_text", fake_translate)
 
         blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
 
+        assert calls == ["api2"]
         assert blocks[0]["translated_text"] == "主译"
 
     def test_next_reviewer_still_runs_after_previous_failure(self, monkeypatch):
@@ -423,12 +435,19 @@ class TestReviewTranslation:
         assert out == "润色后的标题"
 
     def test_review_failure_keeps_draft(self, monkeypatch):
-        monkeypatch.setattr(translator, "translate_text", lambda *a, **k: None)
+        calls = []
+
+        def fake_translate(*args, **kwargs):
+            calls.append(kwargs["provider"]["id"])
+            return None
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
 
         out = review_translation(
             "标题初稿", source_text="Title", label="标题", config=_cfg(),
         )
 
+        assert calls == ["api2"]
         assert out == "标题初稿"
 
     def test_missing_review_prompt_skips_polish(self, monkeypatch):
@@ -536,6 +555,8 @@ class TestTitleReviewHook:
             block["translated_text"] = "正文译文"
 
     def test_scraper_reviews_title_before_body(self, monkeypatch):
+        order = []
+        captured = {}
         article = {
             "title": "Title",
             "release_date": "",
@@ -544,14 +565,25 @@ class TestTitleReviewHook:
         }
         monkeypatch.setattr(scraper, "parse_article_page", lambda *a, **k: article)
         monkeypatch.setattr(scraper, "translate_text", lambda *a, **k: "标题初稿")
-        monkeypatch.setattr(scraper, "translate_blocks", self._fake_blocks)
+
+        def fake_blocks(blocks, **kwargs):
+            order.append("body_translate")
+            self._fake_blocks(blocks, **kwargs)
+
+        def fake_review(text, **kwargs):
+            order.append("title_review")
+            captured.update(text=text, **kwargs)
+            return "润色标题"
+
+        monkeypatch.setattr(scraper, "translate_blocks", fake_blocks)
         monkeypatch.setattr(scraper, "summarize_translated", lambda *a, **k: "")
-        captured = self._capture_review(monkeypatch, scraper)
+        monkeypatch.setattr(scraper, "review_translation", fake_review)
 
         data = scraper.process_article(
             {"url": "https://example.com/a", "title": "Title"}, config=_cfg(),
         )
 
+        assert order == ["title_review", "body_translate"]
         assert data["translated_title"] == "润色标题"
         assert captured["text"] == "标题初稿"
         assert captured["source_text"] == "Title"
@@ -626,9 +658,13 @@ class TestSummaryReview:
         assert review_item["translated_text"] == "摘要初稿"
 
     def test_summary_review_failure_keeps_generated_summary(self, monkeypatch):
+        calls = []
+
         def fake_translate(text, **kwargs):
             if kwargs.get("provider") is None:
+                calls.append("main")
                 return "摘要初稿"
+            calls.append(kwargs["provider"]["id"])
             return None
 
         monkeypatch.setattr(translator, "translate_text", fake_translate)
@@ -639,6 +675,7 @@ class TestSummaryReview:
             glossary={},
         )
 
+        assert calls == ["main", "api2"]
         assert out == "摘要初稿"
 
     def test_summary_review_cleaned_empty_keeps_generated_summary(self, monkeypatch):

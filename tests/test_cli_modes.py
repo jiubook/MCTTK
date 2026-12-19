@@ -138,8 +138,8 @@ class TestTranslationConfigGate:
                 "mode": "review", "main": "api1", "reviewers": ["api2"], "review_rounds": 2,
             },
             "translation_providers": {
-                "api1": {"host": "api1.test", "api_key": "test", "model": "m1"},
-                "api2": {"host": "api2.test", "api_key": "test", "model": "m2"},
+                "api1": {"host": "api1.test", "api_key": "api1-secret-key", "model": "m1"},
+                "api2": {"host": "api2.test", "api_key": "api2-secret-key", "model": "m2"},
             },
         }
 
@@ -150,3 +150,5 @@ class TestTranslationConfigGate:
         assert "api1" in summary
         assert "api2" in summary
         assert "2 轮" in summary
+        assert "api1-secret-key" not in summary
+        assert "api2-secret-key" not in summary
