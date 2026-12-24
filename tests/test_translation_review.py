@@ -356,6 +356,31 @@ class TestReviewFailureFallback:
 
         assert blocks[0]["translated_text"] == original
 
+    def test_whitespace_review_does_not_erase_previous_polish(self, monkeypatch):
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            provider = kwargs.get("provider")
+            if provider is None:
+                return _batch_response(items, lambda item: "主译")
+            if provider["id"] == "api2":
+                return _batch_response(items, lambda item: "第一轮润色")
+            # 清理后会只剩换行的嵌套 JSON：不能被当成非空译文覆盖上一轮润色
+            blank = '{"translations": [{"translated_text": "\\n"}, {"translated_text": " "}]}'
+            return json.dumps({
+                "translations": [
+                    {"id": item["id"], "translated_text": blank}
+                    for item in items
+                ],
+            }, ensure_ascii=False)
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(
+            _blocks(["Hello"]), config=_cfg(reviewers=("api2", "api3")), glossary={},
+        )
+
+        assert blocks[0]["translated_text"] == "第一轮润色"
+
     def test_next_reviewer_still_runs_after_previous_failure(self, monkeypatch):
         calls = []
 

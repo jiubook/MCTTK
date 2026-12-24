@@ -594,7 +594,7 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
         if not isinstance(value, str):
             invalid_values += 1
             continue
-        text = _clean_translation_value(value)
+        text = _clean_translation_value(value).strip()
         if not text:
             continue
         if _review_candidate_unusable(previous_by_id.get(item_id, ""), text):
