@@ -181,6 +181,7 @@ class TestConfigValidation:
     def test_unused_provider_is_not_validated(self):
         cfg = _cfg(selected="api1")
         cfg["translation_providers"]["api2"]["api_key"] = ""
+        cfg["translation_providers"]["api2"]["api_key_env"] = 123
 
         roles = validate_translation_config(cfg)
 

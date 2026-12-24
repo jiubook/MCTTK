@@ -439,16 +439,18 @@ def _normalize_provider(provider_id: str, entry: dict, *, legacy: bool) -> dict:
         raise TranslationConfigError(f"翻译 provider「{provider_id}」必须是对象")
     source = {**DEFAULT_CONFIG["openai_compat"], **entry} if legacy else entry
     api_key_env = source.get("api_key_env")
-    if api_key_env is not None and not isinstance(api_key_env, str):
-        raise TranslationConfigError(
-            f"翻译 provider「{provider_id}」的 api_key_env 必须是字符串"
-        )
+    if api_key_env is None:
+        api_key_env = ""
+    elif isinstance(api_key_env, str):
+        api_key_env = api_key_env.strip()
+    # 非字符串原样保留，等 validate_translation_config 只在生效 provider 上报错：
+    # 没被选中的 provider 写错格式不应该阻止启动
     return {
         "id": provider_id,
         "host": str(source.get("host") or "").strip(),
         "endpoint": str(source.get("endpoint") or "").strip() or "/v1/chat/completions",
         "api_key": str(source.get("api_key") or "").strip(),
-        "api_key_env": (api_key_env or "").strip(),
+        "api_key_env": api_key_env,
         "model": str(source.get("model") or "").strip(),
         "json_schema": source.get("json_schema", True),
         "max_tokens": source.get("max_tokens", 10000),
@@ -587,6 +589,11 @@ def validate_translation_config(cfg: dict | None) -> dict:
             missing.append("api_key")
         if not provider["model"] or "your-" in provider["model"]:
             missing.append("model")
+        api_key_env = provider.get("api_key_env")
+        if api_key_env != "" and not isinstance(api_key_env, str):
+            raise TranslationConfigError(
+                f"翻译 provider「{provider_id}」的 api_key_env 必须是字符串"
+            )
         if missing:
             raise TranslationConfigError(
                 f"翻译 provider「{provider_id}」未配置 {' / '.join(missing)}"
