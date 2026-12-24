@@ -896,16 +896,12 @@ class TestSummaryReview:
 
         assert out == "摘要初稿"
 
-    def test_disabled_api_summary_local_fallback_is_reviewed(self, monkeypatch):
+    def test_disabled_api_summary_skips_review_and_api(self, monkeypatch):
         calls = []
 
         def fake_translate(text, **kwargs):
-            provider = kwargs.get("provider")
-            assert provider is not None, "关闭 API 摘要时只应调用评审器"
-            calls.append(provider["id"])
-            items = json.loads(text)
-            assert items[0]["translated_text"] == "正文内容"
-            return _batch_response(items, lambda item: "润色后的摘要")
+            calls.append(1)
+            return "不该调用"
 
         monkeypatch.setattr(translator, "translate_text", fake_translate)
         cfg = self._summary_cfg()
@@ -918,8 +914,8 @@ class TestSummaryReview:
             glossary={},
         )
 
-        assert out == "润色后的摘要"
-        assert calls == ["api2"]
+        assert out == "正文内容"
+        assert calls == []
 
     def test_api_summary_failure_local_fallback_is_reviewed(self, monkeypatch):
         calls = []

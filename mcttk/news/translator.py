@@ -1167,7 +1167,9 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
     if not summary_cfg.get("enabled", True):
         summary = _local_summary(blocks, limit)
         log_info("[摘要] 已关闭 API 总结，改用正文截取（%d 字）: %s", len(summary), summary)
-        return finalize_summary(summary)
+        # 关闭 API 摘要意味着这条链路不再调用任何 API：不能又为省额度关闭总结、
+        # 却在 review 模式下把本地截取送给评审产生额外费用
+        return summary
 
     if not excerpt:
         return ""
