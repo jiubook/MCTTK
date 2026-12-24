@@ -760,7 +760,13 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
         return blocks
     cfg = config or _get_cfg()
     gls = glossary if glossary is not None else _get_glossary()
-    review_roles = _review_roles(cfg)
+    try:
+        roles = resolve_translation_roles(cfg)
+    except TranslationConfigError as e:
+        log_warning("[评审] 翻译配置错误，跳过评审: %s", e)
+        roles = None
+    review_roles = roles if roles is not None and roles["mode"] == "review" else None
+    main_provider = roles["main"] if roles is not None else None
 
     for block in blocks:
         if block.get("type") == "pre":
@@ -815,7 +821,8 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
         translated_result = translate_text(
             json.dumps(batch, ensure_ascii=False, indent=0),
             system_prompt=batch_system_prompt, use_glossary=False, config=cfg,
-            response_schema=_BATCH_TRANSLATION_SCHEMA
+            response_schema=_BATCH_TRANSLATION_SCHEMA,
+            provider=main_provider,
         )
         if not translated_result:
             return {}

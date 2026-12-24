@@ -53,6 +53,24 @@ def _cfg(mode="review", main="api1", reviewers=("api2",), rounds=1):
     }
 
 
+def _is_main_call(text, provider):
+    """翻译测试里区分主翻译与评审调用。
+
+    正文主翻译现在会显式传主 provider，不能再靠 provider is None 判断；
+    同一 provider 兼任评审时，用输入条目结构区分：主翻译条目带 text，
+    评审条目带 source_text / translated_text。标题与摘要主翻译仍不传 provider。
+    """
+    if provider is None:
+        return True
+    if provider["id"] != "api1":
+        return False
+    try:
+        items = json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        return True
+    return bool(items) and "text" in items[0]
+
+
 def _blocks(texts):
     return [
         {"id": f"b{i + 1:04d}", "type": "p", "source_text": text}
@@ -77,7 +95,7 @@ class TestBodyReviewChain:
         def fake_translate(text, **kwargs):
             items = json.loads(text)
             provider = kwargs.get("provider")
-            if provider is None:
+            if _is_main_call(text, provider):
                 calls.append(("main", len(items)))
                 return _batch_response(items, lambda item: "主译")
             calls.append((provider["id"], len(items)))
@@ -106,7 +124,7 @@ class TestBodyReviewChain:
         def fake_translate(text, **kwargs):
             items = json.loads(text)
             provider = kwargs.get("provider")
-            if provider is None:
+            if _is_main_call(text, provider):
                 return _batch_response(items, lambda item: "主译")
             calls.append(provider["id"])
             return _batch_response(items, lambda item: f"{item['translated_text']}+")
@@ -125,8 +143,8 @@ class TestBodyReviewChain:
         def fake_translate(text, **kwargs):
             items = json.loads(text)
             provider = kwargs.get("provider")
-            providers.append(provider["id"] if provider else "main")
-            if provider is None:
+            providers.append("main" if _is_main_call(text, provider) else provider["id"])
+            if _is_main_call(text, provider):
                 return _batch_response(items, lambda item: "主译")
             return _batch_response(items, lambda item: "同一个 provider 润色")
 
@@ -146,7 +164,7 @@ class TestBodyReviewChain:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             captured["text"] = text
             captured["system_prompt"] = kwargs["system_prompt"]
@@ -179,14 +197,14 @@ class TestBodyReviewChain:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            calls.append(kwargs.get("provider"))
+            calls.append(kwargs["provider"]["id"])
             return _batch_response(items, lambda item: "主译")
 
         monkeypatch.setattr(translator, "translate_text", fake_translate)
 
         blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(mode="only"), glossary={})
 
-        assert calls == [None]
+        assert calls == ["api1"]
         assert blocks[0]["translated_text"] == "主译"
 
 
@@ -196,7 +214,7 @@ class TestReviewFailureFallback:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             calls.append(kwargs["provider"]["id"])
             return ""
@@ -211,7 +229,7 @@ class TestReviewFailureFallback:
     def test_invalid_review_output_keeps_previous_version(self, monkeypatch, capsys):
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             return "这是一段解释性文字，不是译文 JSON"
 
@@ -225,7 +243,7 @@ class TestReviewFailureFallback:
     def test_truncated_review_json_does_not_salvage_partial_items(self, monkeypatch):
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             return '{"translations": [{"id": "t0000", "translated_text": "残缺候选"}'
 
@@ -238,7 +256,7 @@ class TestReviewFailureFallback:
     def test_non_string_reviewed_text_does_not_overwrite(self, monkeypatch):
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             return json.dumps({
                 "translations": [
@@ -255,7 +273,7 @@ class TestReviewFailureFallback:
     def test_mismatched_id_alias_does_not_overwrite(self, monkeypatch):
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             return json.dumps({
                 "translations": [
@@ -272,7 +290,7 @@ class TestReviewFailureFallback:
     def test_partial_review_updates_only_valid_items(self, monkeypatch):
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: f"主译-{item['id']}")
             return json.dumps({
                 "translations": [
@@ -292,7 +310,7 @@ class TestReviewFailureFallback:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             calls.append(kwargs["provider"]["id"])
             return json.dumps({
@@ -314,7 +332,7 @@ class TestReviewFailureFallback:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             calls.append(kwargs["provider"]["id"])
             raise RuntimeError("review boom")
@@ -331,7 +349,7 @@ class TestReviewFailureFallback:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: original)
             return _batch_response(items, lambda item: "无需修改")
 
@@ -346,7 +364,7 @@ class TestReviewFailureFallback:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: original)
             return _batch_response(items, lambda item: "短稿")
 
@@ -360,7 +378,7 @@ class TestReviewFailureFallback:
         def fake_translate(text, **kwargs):
             items = json.loads(text)
             provider = kwargs.get("provider")
-            if provider is None:
+            if _is_main_call(text, provider):
                 return _batch_response(items, lambda item: "主译")
             if provider["id"] == "api2":
                 return _batch_response(items, lambda item: "第一轮润色")
@@ -387,7 +405,7 @@ class TestReviewFailureFallback:
         def fake_translate(text, **kwargs):
             items = json.loads(text)
             provider = kwargs.get("provider")
-            if provider is None:
+            if _is_main_call(text, provider):
                 return _batch_response(items, lambda item: "主译")
             calls.append(provider["id"])
             if provider["id"] == "api2":
@@ -408,7 +426,7 @@ class TestReviewFailureFallback:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 ids = {item["id"] for item in items}
                 if {"t0000", "t0002"} <= ids:
                     return json.dumps({
@@ -437,7 +455,7 @@ class TestReviewFailureFallback:
     def test_review_does_not_write_to_neighbouring_item(self, monkeypatch):
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 ids = {item["id"] for item in items}
                 if {"t0001", "t0002"} <= ids:
                     return json.dumps({
@@ -462,6 +480,41 @@ class TestReviewFailureFallback:
         assert blocks[0].get("translated_text") is None
         assert blocks[1]["translated_text"] == "润色-1"
         assert blocks[2]["translated_text"] == "主译-2"
+
+
+class TestReviewRoleResolution:
+    def test_out_of_range_review_rounds_warns_once_per_body(self, monkeypatch, capsys):
+        class FakeResponse:
+            def __init__(self, content):
+                self.status_code = 200
+                self.headers = {}
+                self._content = content
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._content}}]}
+
+            def raise_for_status(self):
+                pass
+
+        def fake_post(url, **kwargs):
+            items = json.loads(kwargs["json"]["messages"][1]["content"])
+            if "api2.fake-host.test" in url:
+                content = _batch_response(items, lambda item: "润色")
+            else:
+                content = _batch_response(items, lambda item: "主译")
+            return FakeResponse(content)
+
+        monkeypatch.setattr(translator.requests, "post", fake_post)
+        monkeypatch.setattr(translator.time, "sleep", lambda *_: None)
+        cfg = _cfg(rounds=9, reviewers=("api2",))
+        cfg["http"] = {"verify_ssl": False, "proxies": {}, "user_agent": "ua", "accept": "*/*"}
+        cfg["retry"]["translation"]["max_retries"] = 0
+        cfg["concurrency"]["batch_max_items"] = 1
+
+        translate_blocks(_blocks(["a", "b", "c"]), config=cfg, glossary={})
+
+        out = capsys.readouterr().out
+        assert out.count("translation.review_rounds") == 1
 
 
 class TestReviewCircuitBreaker:
@@ -513,7 +566,7 @@ class TestReviewCircuitBreaker:
 
         def fake_translate(text, **kwargs):
             items = json.loads(text)
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return _batch_response(items, lambda item: "主译")
             calls.append(kwargs["provider"]["id"])
             return "这不是 JSON"
@@ -609,7 +662,7 @@ class TestReviewAndGlossaryRepair:
             items = json.loads(text)
             provider = kwargs.get("provider")
             system_prompt = kwargs.get("system_prompt") or ""
-            if provider is None:
+            if _is_main_call(text, provider):
                 if "漏用了指定译名" in system_prompt:
                     repair_calls.append(1)
                     return _batch_response(items, lambda item: "主译补译 苦力怕")
@@ -638,7 +691,7 @@ class TestReviewAndGlossaryRepair:
             items = json.loads(text)
             provider = kwargs.get("provider")
             system_prompt = kwargs.get("system_prompt") or ""
-            if provider is None:
+            if _is_main_call(text, provider):
                 if "漏用了指定译名" in system_prompt:
                     return _batch_response(items, lambda item: "主译补译 苦力怕")
                 return _batch_response(items, lambda item: "主译初稿")
@@ -665,7 +718,7 @@ class TestReviewAndGlossaryRepair:
             items = json.loads(text)
             provider = kwargs.get("provider")
             system_prompt = kwargs.get("system_prompt") or ""
-            if provider is None:
+            if _is_main_call(text, provider):
                 if "漏用了指定译名" in system_prompt:
                     return _batch_response(items, lambda item: "主译补译 苦力怕")
                 return _batch_response(items, lambda item: "主译初稿")
@@ -781,7 +834,7 @@ class TestSummaryReview:
 
         def fake_translate(text, **kwargs):
             provider = kwargs.get("provider")
-            if provider is None:
+            if _is_main_call(text, provider):
                 calls.append(("main", text))
                 return "摘要初稿"
             calls.append((provider["id"], text))
@@ -809,7 +862,7 @@ class TestSummaryReview:
         calls = []
 
         def fake_translate(text, **kwargs):
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 calls.append("main")
                 return "摘要初稿"
             calls.append(kwargs["provider"]["id"])
@@ -828,7 +881,7 @@ class TestSummaryReview:
 
     def test_summary_review_cleaned_empty_keeps_generated_summary(self, monkeypatch):
         def fake_translate(text, **kwargs):
-            if kwargs.get("provider") is None:
+            if _is_main_call(text, kwargs.get("provider")):
                 return "摘要初稿"
             items = json.loads(text)
             return _batch_response(items, lambda item: "摘要：")
@@ -873,7 +926,7 @@ class TestSummaryReview:
 
         def fake_translate(text, **kwargs):
             provider = kwargs.get("provider")
-            if provider is None:
+            if _is_main_call(text, provider):
                 calls.append("main")
                 return None
             calls.append(provider["id"])
