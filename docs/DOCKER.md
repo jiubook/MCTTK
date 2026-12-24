@@ -36,6 +36,11 @@ Compose 会通过 `env_file` 把 `.env` 里的全部变量透传进容器；配�
 及以上。旧版本 Compose 不识别该写法，请先升级，或至少创建一个空 `.env`（`touch .env`）再启动。
 没有 `.env` 时，写在宿主机环境变量或 `config.json` 里的凭据仍照常生效。
 
+> 注意：`.env` 是整份透传的，MCBBS 配置还会读取 `MCBBS_BASE_URL`、`MCBBS_FORUM_FID` 与
+> `MCBBS_CAPTCHA_ANSWER` 三个环境变量。它们以前不会进容器；老部署的 `.env` 里如果留着这些
+> 旧变量，升级前请检查（`MCBBS_CAPTCHA_ANSWER` 当前版本未启用，配置后会导致验证码输出错误，
+> 见 [USAGE.md](USAGE.md)）。
+
 2. 若还没有本地配置，先 `cp config/config.sample.json config/config.json`（`config/config.json` 不入库），
    确认其中的 API 配置正确，然后启动：
 
@@ -150,6 +155,8 @@ docker compose -f docker-compose.release.yml up -d
 
 `.env` 不是必需的，没有它也能直接 `up -d`（前提是使用 Docker Compose 2.24 及以上；
 旧版本请先 `touch .env`）。密钥写在宿主机环境变量或 `config.json` 里的部署无需为了升级补这个文件。
+升级前同样请检查老 `.env` 里的 `MCBBS_BASE_URL`、`MCBBS_FORUM_FID`、`MCBBS_CAPTCHA_ANSWER`，
+透传后它们会实际生效。
 
 可用标签：
 

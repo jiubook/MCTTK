@@ -424,6 +424,9 @@ MCBBS_CAPTCHA_ANSWER 仅作占位，未来添加安全回答验证时使用
 
 当前版本下配置后，会导致验证码输出错误
 
+用 Docker Compose 部署时 `.env` 会整份透传进容器，`.env` 里遗留的 `MCBBS_CAPTCHA_ANSWER`、
+`MCBBS_BASE_URL`、`MCBBS_FORUM_FID` 升级后会真正生效；升级前请检查并删除不需要的项。
+
 
 ### 3. 运行
 
