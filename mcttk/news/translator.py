@@ -803,6 +803,9 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
     batches = _chunk_items_for_translation(items_to_translate, max_chars=batch_max_chars, max_items=batch_max_items)
     system_prompt = cfg["prompts"]["translate_blocks_system"]
     translate_idx_to_translation = {}
+    # 记录哪些条目在主翻译阶段真的被评审成功过：术语补译评审失败时，
+    # 只有这些条目需要保留已评审的旧译文，其余条目可以接受未评审的补译
+    reviewed_translate_idxs: set[int] = set()
     log_info("[翻译] 开始翻译 %d 个文本块（%d 批次，并发 %d，每批 ≤%d 字 / ≤%d 项）",
              len(items_to_translate), len(batches), max(1, max_workers),
              batch_max_chars, batch_max_items)
@@ -862,6 +865,7 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
     def translate_batch(batch_index, batch):
         batch_started = time.monotonic()
         batch_translations = translate_items(batch, f"批次 {batch_index + 1}")
+        reviewed_idxs: set[int] = set()
         if batch_translations and review_roles is not None:
             try:
                 review_items = []
@@ -874,7 +878,7 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
                         "source_text": str(item.get("text") or ""),
                         "translated_text": batch_translations[idx],
                     })
-                reviewed = _apply_review_chain(
+                reviewed, reviewed_ids = _run_review_chain(
                     review_items, review_roles, cfg, gls, f"批次 {batch_index + 1}",
                 )
                 for item in reviewed:
@@ -882,6 +886,11 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
                     text = str(item.get("translated_text") or "").strip()
                     if idx >= 0 and text:
                         batch_translations[idx] = text
+                id_to_idx = {str(item["id"]): _item_translate_idx(item) for item in review_items}
+                reviewed_idxs = {
+                    id_to_idx[item_id] for item_id in reviewed_ids
+                    if item_id in id_to_idx and id_to_idx[item_id] >= 0
+                }
             except Exception as e:  # noqa: BLE001 - 评审异常必须保留主翻译结果
                 log_warning("[评审] 批次 %d 评审异常，保留主翻译: %s", batch_index + 1, e)
         if batch_translations:
@@ -891,12 +900,14 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
         else:
             log_error("[翻译] 批次 %d/%d 失败，跳过（%d 项）",
                       batch_index + 1, len(batches), len(batch))
-        return batch_translations
+        return batch_translations, reviewed_idxs
 
     if max_workers <= 1:
         for i, batch in enumerate(batches):
             try:
-                translate_idx_to_translation.update(translate_batch(i, batch))
+                translations, reviewed_idxs = translate_batch(i, batch)
+                translate_idx_to_translation.update(translations)
+                reviewed_translate_idxs.update(reviewed_idxs)
             except Exception as e:  # noqa: BLE001 - 与并发分支一致：单批异常不中断整篇
                 log_error(f"[翻译] 批次异常: {e}")
     else:
@@ -904,7 +915,9 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
             futures = {executor.submit(translate_batch, i, b): i for i, b in enumerate(batches)}
             for future in as_completed(futures):
                 try:
-                    translate_idx_to_translation.update(future.result())
+                    translations, reviewed_idxs = future.result()
+                    translate_idx_to_translation.update(translations)
+                    reviewed_translate_idxs.update(reviewed_idxs)
                 except Exception as e:
                     log_error(f"[翻译] 批次异常: {e}")
 
@@ -933,15 +946,28 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
                 review_items, review_roles, cfg, gls, "词汇表补译",
             )
             result = {}
+            reviewed_by_idx = {}
             for item in reviewed:
                 idx = _item_translate_idx(item)
                 text = str(item.get("translated_text") or "").strip()
                 if str(item["id"]) in reviewed_ids and text:
-                    result[idx] = text
+                    reviewed_by_idx[idx] = text
+            for item in review_items:
+                idx = _item_translate_idx(item)
+                if str(item["id"]) in reviewed_ids:
+                    if reviewed_by_idx.get(idx):
+                        result[idx] = reviewed_by_idx[idx]
+                elif idx not in reviewed_translate_idxs:
+                    # 这条旧译文从来没被评审过，评审不可用时不能拿"未评审"
+                    # 当作丢弃补译的理由，否则开了评审反而比 only 模式译名更差
+                    result[idx] = fixed[idx]
             return result
         except Exception as e:  # noqa: BLE001 - 评审异常时放弃补译候选，保留上一版
             log_warning("[评审] 词汇表补译评审异常，保留上一版: %s", e)
-            return {}
+            return {
+                idx: text for idx, text in fixed.items()
+                if idx not in reviewed_translate_idxs
+            }
 
     if gls and gls_cfg.get("verify", True) and translate_idx_to_translation:
         translate_idx_to_translation = repair_glossary_misses(

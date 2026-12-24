@@ -633,6 +633,34 @@ class TestReviewAndGlossaryRepair:
         assert review_calls == ["api2", "api2"]
         assert blocks[0]["translated_text"] == "评审初稿"
 
+    def test_unreviewed_repair_candidate_is_kept_when_review_unavailable(self, monkeypatch):
+        review_calls = []
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            provider = kwargs.get("provider")
+            system_prompt = kwargs.get("system_prompt") or ""
+            if provider is None:
+                if "漏用了指定译名" in system_prompt:
+                    return _batch_response(items, lambda item: "主译补译 苦力怕")
+                return _batch_response(items, lambda item: "主译初稿")
+            review_calls.append(provider["id"])
+            if len(review_calls) == 1:
+                # 主翻译评审返回了有效 JSON 但没有条目，视为这条从未评审成功
+                return json.dumps({"translations": []})
+            return None
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(
+            _blocks(["Creeper appears"]),
+            config=self._glossary_cfg(),
+            glossary=self._glossary(),
+        )
+
+        assert review_calls == ["api2", "api2"]
+        assert blocks[0]["translated_text"] == "主译补译 苦力怕"
+
 
 class TestTitleReviewHook:
     def _capture_review(self, monkeypatch, owner):
