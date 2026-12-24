@@ -3,6 +3,7 @@
 import contextlib
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -526,6 +527,34 @@ def _review_roles(cfg: dict) -> dict | None:
     return roles if roles["mode"] == "review" else None
 
 
+_REVIEW_FAILED_KEY = "_review_failed_providers"
+_REVIEW_STATE_LOCK = threading.Lock()
+
+
+def _review_failed_providers(cfg: dict) -> set[str]:
+    """本次运行内已请求失败、需要跳过的评审 provider id。
+
+    状态挂在配置对象上：CLI 一次运行只加载一份配置，各篇文章共享同一个 cfg，
+    因此某个评审 provider 在整轮运行里只会在第一次请求失败后停用；测试隔离也靠
+    每次传入新的 cfg，不会互相污染。
+    """
+    failed = cfg.get(_REVIEW_FAILED_KEY)
+    if not isinstance(failed, set):
+        failed = set()
+        cfg[_REVIEW_FAILED_KEY] = failed
+    return failed
+
+
+def _mark_review_provider_failed(cfg: dict, provider_id: str) -> bool:
+    """标记评审 provider 本轮不可用；首次标记返回 True，用来只告警一次。"""
+    failed = _review_failed_providers(cfg)
+    with _REVIEW_STATE_LOCK:
+        if provider_id in failed:
+            return False
+        failed.add(provider_id)
+        return True
+
+
 def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
     """严格解析评审返回，返回 {原始 id: 润色后译文}。
 
@@ -580,7 +609,11 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
 
 
 def _review_once(review_items, provider, cfg, gls, label):
-    """调用一个评审 provider 润色一批条目，返回 {原始 id: 润色后译文}。"""
+    """调用一个评审 provider 润色一批条目，返回 {原始 id: 润色后译文}。
+
+    请求级失败（重试耗尽或响应为空）返回 None，与"请求成功但返回不可用 JSON"
+    的 {} 区分开：前者会让调用方在本轮运行内停用该 provider。
+    """
     try:
         system_prompt = str((cfg.get("prompts") or {}).get("translate_review_system") or "").strip()
         if not system_prompt:
@@ -604,7 +637,7 @@ def _review_once(review_items, provider, cfg, gls, label):
             provider=provider,
         )
         if not raw:
-            return {}
+            return None
         return _parse_review_translation(raw, review_items, label)
     except Exception as e:  # noqa: BLE001 - 评审失败必须回退到上一版，不能影响主翻译结果
         log_warning("[评审] %s 调用失败，保留上一版: %s", label, e)
@@ -622,16 +655,27 @@ def _run_review_chain(review_items, roles, cfg, gls, label):
         for item in review_items
     ]
     reviewed_ids: set[str] = set()
+    failed_providers = _review_failed_providers(cfg)
     for round_index in range(1, roles["rounds"] + 1):
         for provider in roles["reviewers"]:
+            provider_id = provider["id"]
+            if provider_id in failed_providers:
+                continue
             active = [
                 item for item in current
                 if str(item.get("translated_text") or "").strip()
             ]
             if not active:
                 return current, reviewed_ids
-            stage_label = f"{label} 第 {round_index} 轮 {provider['id']}"
+            stage_label = f"{label} 第 {round_index} 轮 {provider_id}"
             updated = _review_once(active, provider, cfg, gls, stage_label)
+            if updated is None:
+                if _mark_review_provider_failed(cfg, provider_id):
+                    log_warning(
+                        "[评审] provider %s 请求失败（重试耗尽），本轮剩余评审跳过它: %s",
+                        provider_id, stage_label,
+                    )
+                continue
             if not updated:
                 log_warning("[评审] %s 未产出有效润色，保留上一版", stage_label)
                 continue

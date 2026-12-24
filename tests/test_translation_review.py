@@ -2,6 +2,8 @@
 
 import json
 
+import requests
+
 import mcttk.news.feedback as feedback
 import mcttk.news.scraper as scraper
 import mcttk.news.translator as translator
@@ -405,6 +407,69 @@ class TestReviewFailureFallback:
         assert blocks[0].get("translated_text") is None
         assert blocks[1]["translated_text"] == "润色-1"
         assert blocks[2]["translated_text"] == "主译-2"
+
+
+class TestReviewCircuitBreaker:
+    def _cfg(self, batch_items=10):
+        cfg = _cfg(rounds=1, reviewers=("api2",))
+        cfg["http"] = {"verify_ssl": False, "proxies": {}, "user_agent": "ua", "accept": "*/*"}
+        cfg["retry"]["translation"]["max_retries"] = 2
+        cfg["concurrency"]["batch_max_items"] = batch_items
+        return cfg
+
+    def test_request_failure_disables_reviewer_for_rest_of_run(self, monkeypatch):
+        review_requests = []
+        main_requests = []
+
+        class FakeResponse:
+            def __init__(self, content):
+                self.status_code = 200
+                self.headers = {}
+                self._content = content
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._content}}]}
+
+            def raise_for_status(self):
+                pass
+
+        def fake_post(url, **kwargs):
+            if "api2.fake-host.test" in url:
+                review_requests.append(url)
+                raise requests.exceptions.ConnectTimeout("评审超时")
+            main_requests.append(url)
+            items = json.loads(kwargs["json"]["messages"][1]["content"])
+            return FakeResponse(_batch_response(items, lambda item: "主译"))
+
+        monkeypatch.setattr(translator.requests, "post", fake_post)
+        monkeypatch.setattr(translator.time, "sleep", lambda *_: None)
+
+        blocks = translate_blocks(
+            _blocks(["a", "b", "c"]), config=self._cfg(batch_items=1), glossary={},
+        )
+
+        assert len(main_requests) == 3
+        # max_retries=2 时首批会尝试 3 次，之后本轮直接跳过该评审 provider
+        assert len(review_requests) == 3
+        assert [block["translated_text"] for block in blocks] == ["主译"] * 3
+
+    def test_invalid_review_json_does_not_open_circuit(self, monkeypatch):
+        calls = []
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            if kwargs.get("provider") is None:
+                return _batch_response(items, lambda item: "主译")
+            calls.append(kwargs["provider"]["id"])
+            return "这不是 JSON"
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        translate_blocks(
+            _blocks(["a", "b"]), config=self._cfg(batch_items=1), glossary={},
+        )
+
+        assert calls == ["api2", "api2"]
 
 
 class TestReviewTranslation:
