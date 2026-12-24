@@ -574,10 +574,15 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
         return {}
 
     allowed_ids = {str(item["id"]) for item in review_items}
+    previous_by_id = {
+        str(item["id"]): str(item.get("translated_text") or "").strip()
+        for item in review_items
+    }
     updated = {}
     rejected: set[str] = set()
     duplicated: set[str] = set()
     invalid_values = 0
+    unusable_values = 0
     for obj in entries:
         if not isinstance(obj, dict):
             continue
@@ -592,6 +597,9 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
         text = _clean_translation_value(value)
         if not text:
             continue
+        if _review_candidate_unusable(previous_by_id.get(item_id, ""), text):
+            unusable_values += 1
+            continue
         if item_id in updated:
             duplicated.add(item_id)
             continue
@@ -602,10 +610,31 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
     if invalid_values:
         log_warning("[评审] %s 忽略了 %d 个 translated_text 非字符串的条目",
                     label, invalid_values)
+    if unusable_values:
+        log_warning("[评审] %s 忽略了 %d 条“无需修改”或长度骤减的评审返回，保留上一版",
+                    label, unusable_values)
     if duplicated:
         log_warning("[评审] %s 忽略了重复的 id（保留首次出现的译文）: %s",
                     label, ", ".join(sorted(duplicated)))
     return updated
+
+
+_REVIEW_NO_CHANGE_MARKERS = {
+    "无需修改", "无需改动", "无须修改", "无须改动",
+    "不需要修改", "不需要改动", "无需润色", "不需要润色", "保持不变",
+}
+
+
+def _review_candidate_unusable(previous: str, candidate: str) -> bool:
+    """判断评审返回是否明显不是译文，应保留上一版。
+
+    模型偶尔无视提示词，把“无需修改”这类说明写进 translated_text；正常的同语言
+    润色也不会把文本缩到不足一半，长度骤减通常意味着评审删掉了内容。
+    """
+    compact = candidate.strip(" \t\r\n。.!！")
+    if compact in _REVIEW_NO_CHANGE_MARKERS:
+        return True
+    return len(previous) >= 8 and len(candidate) * 2 < len(previous)
 
 
 def _review_once(review_items, provider, cfg, gls, label):

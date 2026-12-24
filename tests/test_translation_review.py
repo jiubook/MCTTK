@@ -326,6 +326,36 @@ class TestReviewFailureFallback:
         assert calls == ["api2"]
         assert blocks[0]["translated_text"] == "主译"
 
+    def test_no_change_wording_does_not_overwrite_translation(self, monkeypatch):
+        original = "这是一段已经翻译正确且流畅的正文译文。"
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            if kwargs.get("provider") is None:
+                return _batch_response(items, lambda item: original)
+            return _batch_response(items, lambda item: "无需修改")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
+
+        assert blocks[0]["translated_text"] == original
+
+    def test_review_length_collapse_does_not_overwrite_translation(self, monkeypatch):
+        original = "这是一段已经翻译正确且流畅的正文译文。"
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            if kwargs.get("provider") is None:
+                return _batch_response(items, lambda item: original)
+            return _batch_response(items, lambda item: "短稿")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(_blocks(["Hello"]), config=_cfg(), glossary={})
+
+        assert blocks[0]["translated_text"] == original
+
     def test_next_reviewer_still_runs_after_previous_failure(self, monkeypatch):
         calls = []
 

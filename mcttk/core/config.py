@@ -66,7 +66,9 @@ DEFAULT_CONFIG = {
             "4. 返回一个 JSON 对象，格式为：\n"
             "{\"translations\": [{\"id\": \"t0000\", \"translated_text\": \"润色后的中文\"}]}\n"
             "5. id、条目数量和顺序必须与输入完全一致\n"
-            "6. 只输出 JSON，不要解释"
+            "6. 只输出 JSON，不要解释\n"
+            "7. translated_text 已准确流畅、不需要改动时，原样返回该条 translated_text；"
+            "不要把“无需修改”“无需改动”之类的说明当作译文"
         ),
         "translate_title_system": (
             "请将 Minecraft 新闻标题翻译成简体中文。"
