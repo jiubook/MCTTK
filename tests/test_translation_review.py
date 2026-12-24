@@ -826,3 +826,39 @@ class TestSummaryReview:
 
         assert out == "摘要初稿"
         assert providers == [None]
+
+    def test_only_mode_local_summary_keeps_original_quotes(self, monkeypatch):
+        calls = []
+
+        def fake_translate(*args, **kwargs):
+            calls.append(1)
+            return "不该调用"
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+        cfg = self._summary_cfg(mode="only")
+        cfg["summary"]["enabled"] = False
+        text = "「挖矿愉快」团队带来了新的快照。"
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": text}],
+            title="标题",
+            config=cfg,
+            glossary={},
+        )
+
+        assert out == text
+        assert calls == []
+
+    def test_only_mode_api_failure_fallback_summary_keeps_original_quotes(self, monkeypatch):
+        monkeypatch.setattr(translator, "translate_text", lambda *args, **kwargs: None)
+        cfg = self._summary_cfg(mode="only")
+        text = "「挖矿愉快」团队带来了新的快照。"
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": text}],
+            title="标题",
+            config=cfg,
+            glossary={},
+        )
+
+        assert out == text

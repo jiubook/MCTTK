@@ -1096,6 +1096,10 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
             config=cfg,
             glossary=gls,
         )
+        if reviewed == candidate:
+            # only 模式或评审失败时没改过候选：本地兜底摘要的首尾引号是正文原样，
+            # 不能当成模型包装剥掉（旧流程就是原样返回）
+            return candidate
         return _clean_summary(reviewed) or candidate
 
     if not summary_cfg.get("enabled", True):
