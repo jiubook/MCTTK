@@ -13,7 +13,7 @@ Minecraft 官方资讯 → 中文社区，一条自动化流水线
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](#)
 [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/jiubook/MCTTK/pkgs/container/mcttk)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/gpl-3.0.zh-cn.html)
-[![MCBBS紀念版2群](https://img.shields.io/badge/MCBBS紀念版2群-1020121333-orange.svg?logo=qq)](https://qm.qq.com/cgi-bin/qm/qr?_wv=1027&k=cWimZfaBzg4kpFrpt9G9yErBqBuarD6z&authKey=sjcLaLvI%2B2fvv6sAIugP4Jj1Z8HsnJB%2FZ1rya%2Bfa%2BTWUxfh1CL0x3AOAC3hbPORm&noverify=0&group_code=1020121333)
+[![MCBBS紀念版3群](https://img.shields.io/badge/MCBBS紀念版3群-1003114997-orange.svg?logo=qq)](https://qm.qq.com/cgi-bin/qm/qr?_wv=1027&k=uuq42cntoJMz_rRMrzWTuubiHe10DLZ8&authKey=5vrG3cm2TxvdHxQ5fr0fTuCUDZlAYSrzKjAURAtdpcTTDYlnPhjXY3DW03tQ1BIg&noverify=0&group_code=1003114997)
 
 </div>
 
