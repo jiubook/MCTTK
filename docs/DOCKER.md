@@ -33,7 +33,8 @@ Compose 会通过 `env_file` 把 `.env` 里的全部变量透传进容器；配�
 按 `config.json` 里对应的 `api_key_env` 在 `.env` 补上变量即可，不需要改 compose 文件。
 手动 `docker run` 时容器只能读到 `-e` 显式传入的变量，额外 provider 的密钥也要逐条加 `-e`。
 `.env` 是可选的：compose 里用的是 `env_file` 的 `required: false` 写法，需要 Docker Compose 2.24
-及以上。旧版本 Compose 不识别该写法，请先升级，或至少创建一个空 `.env`（`touch .env`）再启动。
+及以上。旧版本 Compose 会在解析阶段因不识别该写法直接报错，与 `.env` 是否存在无关，`touch .env`
+救不了；请升级 Compose，或把两份 compose 的 `env_file` 段改回短格式 `- .env`（此时 `.env` 必须存在）。
 没有 `.env` 时，写在宿主机环境变量或 `config.json` 里的凭据仍照常生效。
 
 > 注意：`.env` 是整份透传的，MCBBS 配置还会读取 `MCBBS_BASE_URL`、`MCBBS_FORUM_FID` 与
@@ -154,7 +155,8 @@ docker compose -f docker-compose.release.yml up -d
 升级版本：改 `MCTTK_VERSION` 后重新 `up -d` 即可（必要时先 `docker compose pull`）。
 
 `.env` 不是必需的，没有它也能直接 `up -d`（前提是使用 Docker Compose 2.24 及以上；
-旧版本请先 `touch .env`）。密钥写在宿主机环境变量或 `config.json` 里的部署无需为了升级补这个文件。
+旧版本 Compose 会在解析 `env_file` 长格式时报错，请先升级）。密钥写在宿主机环境变量或
+`config.json` 里的部署无需为了升级补这个文件。
 升级前同样请检查老 `.env` 里的 `MCBBS_BASE_URL`、`MCBBS_FORUM_FID`、`MCBBS_CAPTCHA_ANSWER`，
 透传后它们会实际生效。
 
