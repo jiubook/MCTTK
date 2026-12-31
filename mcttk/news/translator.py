@@ -636,13 +636,14 @@ _REVIEW_NO_CHANGE_MARKERS = {
 def _review_candidate_unusable(previous: str, candidate: str) -> bool:
     """判断评审返回是否明显不是译文，应保留上一版。
 
-    模型偶尔无视提示词，把“无需修改”这类说明写进 translated_text；正常的同语言
-    润色也不会把文本缩到不足一半，长度骤减通常意味着评审删掉了内容。
+    模型偶尔无视提示词，把“无需修改”这类说明写进 translated_text；长度阈值取
+    三分之一而不是一半：评审提示词本就要求消除欧化长句，把冗长初稿精简一半
+    是正当润色，只有缩到不足三分之一才更可能是删内容而不是改写。
     """
     compact = candidate.strip(" \t\r\n。.!！")
     if compact in _REVIEW_NO_CHANGE_MARKERS:
         return True
-    return len(previous) >= 8 and len(candidate) * 2 < len(previous)
+    return len(previous) >= 8 and len(candidate) * 3 < len(previous)
 
 
 def _review_once(review_items, provider, cfg, gls, label):

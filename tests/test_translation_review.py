@@ -694,6 +694,36 @@ class TestReviewTranslation:
         assert review_translation("初稿", source_text="Draft", config=cfg) == "初稿"
         assert calls == []
 
+    def test_moderate_shortening_is_accepted_as_polish(self, monkeypatch):
+        """把冗长初稿精简近一半是正当润色，不应被长度启发式误杀。"""
+        draft = "这" * 60
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            assert kwargs["provider"]["id"] == "api2"
+            return _batch_response(items, lambda item: "短" * 25)
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        out = review_translation(draft, source_text="long source", config=_cfg())
+
+        # 25 * 3 >= 60：精简到一半左右仍应被采纳（旧阈值 25 * 2 < 60 会误杀）
+        assert out == "短" * 25
+
+    def test_extreme_shortening_is_rejected(self, monkeypatch):
+        draft = "这" * 60
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            return _batch_response(items, lambda item: "短" * 15)
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        out = review_translation(draft, source_text="long source", config=_cfg())
+
+        # 15 * 3 < 60：缩到不足三分之一仍按删内容处理，保留上一版
+        assert out == draft
+
 
 class TestReviewAndGlossaryRepair:
     def _glossary_cfg(self):
