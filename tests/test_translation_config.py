@@ -77,6 +77,20 @@ class TestProviders:
         with pytest.raises(TranslationConfigError):
             resolve_translation_providers({"translation_providers": {"api1": "bad"}})
 
+    def test_json_schema_string_false_is_normalized_to_off(self):
+        provider = resolve_translation_providers({
+            "translation_providers": {"api1": {**_provider("api1"), "json_schema": "false"}},
+        })["api1"]
+
+        assert provider["json_schema"] is False
+
+    def test_json_schema_non_bool_is_normalized_to_bool(self):
+        provider = resolve_translation_providers({
+            "translation_providers": {"api1": {**_provider("api1"), "json_schema": 1}},
+        })["api1"]
+
+        assert provider["json_schema"] is True
+
 
 class TestRoleResolution:
     def test_only_mode_single_provider_is_selected_automatically(self):

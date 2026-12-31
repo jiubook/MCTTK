@@ -449,6 +449,25 @@ def _provider_text(value, default: str = ""):
     return value or default
 
 
+def _coerce_json_schema(provider_id: str, value) -> bool:
+    """json_schema 收敛成布尔：字符串 "false"/"0" 等按关闭，其余非布尔按真值。
+
+    JSON 里误写成字符串 "false" 是最常见的真值陷阱：bool("false") 是 True，
+    直接强转会让用户明明写了 false 却仍在发 json_schema 请求，所以按字面判断。
+    """
+    if isinstance(value, bool):
+        return value
+    coerced = (
+        value.strip().lower() not in ("", "false", "0", "no", "off")
+        if isinstance(value, str) else bool(value)
+    )
+    log_warning(
+        "[配置] provider「%s」的 json_schema 不是布尔值（%r），按 %s 处理",
+        provider_id, value, "开启" if coerced else "关闭",
+    )
+    return coerced
+
+
 def _normalize_provider(provider_id: str, entry: dict, *, legacy: bool) -> dict:
     """把单个 provider 配置补齐成统一形状，避免调用方到处 .get()。"""
     if not isinstance(entry, dict):
@@ -468,7 +487,7 @@ def _normalize_provider(provider_id: str, entry: dict, *, legacy: bool) -> dict:
         "api_key": _provider_text(source.get("api_key")),
         "api_key_env": api_key_env,
         "model": _provider_text(source.get("model")),
-        "json_schema": source.get("json_schema", True),
+        "json_schema": _coerce_json_schema(provider_id, source.get("json_schema", True)),
         "max_tokens": source.get("max_tokens", 10000),
         "timeout": source.get("timeout", 120),
     }
