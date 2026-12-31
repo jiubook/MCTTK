@@ -1,6 +1,7 @@
 """test_translation_review.py — 多 provider 评审链的顺序、润色与失败回退测试。"""
 
 import json
+import threading
 
 import requests
 
@@ -578,6 +579,26 @@ class TestReviewCircuitBreaker:
         )
 
         assert calls == ["api2", "api2"]
+
+    def test_concurrent_first_access_shares_one_set(self):
+        """并发首次访问必须拿到同一个集合：锁外的 get-or-create 会互相覆盖。"""
+        cfg = self._cfg()
+        barrier = threading.Barrier(8)
+        results = []
+
+        def worker():
+            barrier.wait()
+            results.append(translator._review_failed_providers(cfg))
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(results) == 8
+        assert all(r is results[0] for r in results)
+        assert cfg[translator._REVIEW_FAILED_KEY] is results[0]
 
 
 class TestReviewTranslation:

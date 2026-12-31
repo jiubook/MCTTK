@@ -537,16 +537,23 @@ def _review_failed_providers(cfg: dict) -> set[str]:
     状态挂在配置对象上：CLI 一次运行只加载一份配置，各篇文章共享同一个 cfg，
     因此某个评审 provider 在整轮运行里只会在第一次请求失败后停用；测试隔离也靠
     每次传入新的 cfg，不会互相污染。
+
+    读取与创建必须整体在锁内完成：多个批次线程并发首次进入时，锁外的
+    get-or-create 会各自建集合互相覆盖，先创建方后续的失败标记会落在
+    被 cfg 丢弃的旧集合上，熔断就此失效一轮。
     """
-    failed = cfg.get(_REVIEW_FAILED_KEY)
-    if not isinstance(failed, set):
-        failed = set()
-        cfg[_REVIEW_FAILED_KEY] = failed
-    return failed
+    with _REVIEW_STATE_LOCK:
+        failed = cfg.get(_REVIEW_FAILED_KEY)
+        if not isinstance(failed, set):
+            failed = set()
+            cfg[_REVIEW_FAILED_KEY] = failed
+        return failed
 
 
 def _mark_review_provider_failed(cfg: dict, provider_id: str) -> bool:
     """标记评审 provider 本轮不可用；首次标记返回 True，用来只告警一次。"""
+    # 先在锁内拿到 cfg 里唯一的集合引用，再持锁写入；两次加锁不嵌套。
+    # 集合一经写入 cfg 就不会再被替换，两次持锁之间引用始终有效。
     failed = _review_failed_providers(cfg)
     with _REVIEW_STATE_LOCK:
         if provider_id in failed:
