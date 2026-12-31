@@ -18,6 +18,7 @@ from mcttk.core.config import (
 from mcttk.core.glossary import (
     _get_glossary,
     build_glossary_prompt_for,
+    find_missing_terms,
     repair_glossary_misses,
 )
 from mcttk.core.http import _make_proxies
@@ -971,8 +972,18 @@ def translate_blocks(blocks: list, config=None, glossary=None) -> list:
             for item in review_items:
                 idx = _item_translate_idx(item)
                 if str(item["id"]) in reviewed_ids:
-                    if reviewed_by_idx.get(idx):
-                        result[idx] = reviewed_by_idx[idx]
+                    polished = reviewed_by_idx.get(idx) or ""
+                    if not polished:
+                        # 评审没有产出可用文本：保持丢弃候选、保留旧译文
+                        continue
+                    # review_items 的原文放在 source_text 字段，与请求体一致
+                    if find_missing_terms(item.get("source_text") or "", polished, gls):
+                        # 评审版丢掉了必用术语：回退本轮合规补译候选（它本来就是
+                        # 冲着术语生成的）；候选也不合规时由下游复检兜底拒绝，
+                        # 行为退化为保留旧译文，不会比不开评审更差
+                        result[idx] = fixed[idx]
+                    else:
+                        result[idx] = polished
                 elif idx not in reviewed_translate_idxs:
                     # 这条旧译文从来没被评审过，评审不可用时不能拿"未评审"
                     # 当作丢弃补译的理由，否则开了评审反而比 only 模式译名更差

@@ -796,6 +796,30 @@ class TestReviewAndGlossaryRepair:
         assert review_calls == ["api2", "api2"]
         assert blocks[0]["translated_text"] == "主译补译 苦力怕"
 
+    def test_reviewed_repair_dropping_term_falls_back_to_candidate(self, monkeypatch):
+        """评审把补译改到丢掉必用术语时，回退本轮合规候选而不是空手而归。"""
+
+        def fake_translate(text, **kwargs):
+            items = json.loads(text)
+            provider = kwargs.get("provider")
+            system_prompt = kwargs.get("system_prompt") or ""
+            if _is_main_call(text, provider):
+                if "漏用了指定译名" in system_prompt:
+                    return _batch_response(items, lambda item: "主译补译 苦力怕")
+                return _batch_response(items, lambda item: "主译初稿")
+            return _batch_response(items, lambda item: "评审改写无术语")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+
+        blocks = translate_blocks(
+            _blocks(["Creeper appears"]),
+            config=self._glossary_cfg(),
+            glossary=self._glossary(),
+        )
+
+        # 修复前：评审版被采纳 → 下游术语复检拒绝 → 只能保留旧译文
+        assert blocks[0]["translated_text"] == "主译补译 苦力怕"
+
 
 class TestTitleReviewHook:
     def _capture_review(self, monkeypatch, owner):
