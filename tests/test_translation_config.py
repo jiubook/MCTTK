@@ -150,6 +150,19 @@ class TestRoleResolution:
         with pytest.raises(TranslationConfigError, match="mode"):
             resolve_translation_roles(_cfg(mode="both"))
 
+    @pytest.mark.parametrize("bad_mode", [False, 0, [], {"mode": "only"}])
+    def test_non_string_mode_is_rejected(self, bad_mode):
+        """mode 写错类型必须报出来，不能被 or 吞成默认的 only。"""
+        with pytest.raises(TranslationConfigError, match="translation.mode"):
+            resolve_translation_roles(_cfg(mode=bad_mode))
+
+    def test_missing_mode_falls_back_to_only(self):
+        roles = resolve_translation_roles({
+            "translation": {"selected": "api1"},
+            "translation_providers": {"api1": _provider("api1")},
+        })
+        assert roles["mode"] == "only"
+
     def test_legacy_review_mode_uses_legacy_provider_for_both_roles(self):
         cfg = {"openai_compat": _provider("legacy"), "translation": {"mode": "review"}}
 
@@ -214,6 +227,29 @@ class TestConfigValidation:
 
         with pytest.raises(TranslationConfigError, match="api_key_env"):
             validate_translation_config(cfg)
+
+    @pytest.mark.parametrize("field,bad_value", [
+        ("host", ["api1.test"]),
+        ("endpoint", {"path": "/v1"}),
+        ("api_key", 12345),
+        ("model", {"name": "test-model"}),
+    ])
+    def test_non_string_fields_on_active_provider_are_reported(self, field, bad_value):
+        """生效 provider 的文本字段写成数组/对象/数字时，启动必须报字段名。"""
+        cfg = _cfg(selected="api1")
+        cfg["translation_providers"]["api1"][field] = bad_value
+
+        with pytest.raises(TranslationConfigError, match=f"{field} 必须是字符串"):
+            validate_translation_config(cfg)
+
+    def test_non_string_field_on_unused_provider_does_not_block_startup(self):
+        """未选中的 provider 类型写错不阻止启动（与 api_key_env 同一口径）。"""
+        cfg = _cfg(selected="api1")
+        cfg["translation_providers"]["api2"]["host"] = []
+
+        roles = validate_translation_config(cfg)
+
+        assert roles["main_id"] == "api1"
 
 
 class TestProviderEnvOverride:

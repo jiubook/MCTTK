@@ -433,6 +433,22 @@ class TranslationConfigError(ValueError):
     """翻译 provider / 角色配置无法解析或缺少必要凭据。"""
 
 
+def _provider_text(value, default: str = ""):
+    """provider 文本字段归一：字符串去首尾空白，缺失或空串给默认值。
+
+    非字符串原样保留、不在这里报错：translation_providers 里未生效的 provider
+    不该阻止启动（同 api_key_env 的口径），类型错误由 validate_translation_config
+    只对实际生效的 provider 报出；旧的 str() 强转会把数组/对象变成 "[]" 这类
+    非空字符串蒙混过关，拖到发请求时才暴露。
+    """
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        return value
+    value = value.strip()
+    return value or default
+
+
 def _normalize_provider(provider_id: str, entry: dict, *, legacy: bool) -> dict:
     """把单个 provider 配置补齐成统一形状，避免调用方到处 .get()。"""
     if not isinstance(entry, dict):
@@ -447,11 +463,11 @@ def _normalize_provider(provider_id: str, entry: dict, *, legacy: bool) -> dict:
     # 没被选中的 provider 写错格式不应该阻止启动
     return {
         "id": provider_id,
-        "host": str(source.get("host") or "").strip(),
-        "endpoint": str(source.get("endpoint") or "").strip() or "/v1/chat/completions",
-        "api_key": str(source.get("api_key") or "").strip(),
+        "host": _provider_text(source.get("host")),
+        "endpoint": _provider_text(source.get("endpoint"), "/v1/chat/completions"),
+        "api_key": _provider_text(source.get("api_key")),
         "api_key_env": api_key_env,
-        "model": str(source.get("model") or "").strip(),
+        "model": _provider_text(source.get("model")),
         "json_schema": source.get("json_schema", True),
         "max_tokens": source.get("max_tokens", 10000),
         "timeout": source.get("timeout", 120),
@@ -502,11 +518,15 @@ def resolve_translation_roles(cfg: dict | None) -> dict:
     elif not isinstance(translation, dict):
         raise TranslationConfigError("translation 必须是对象")
 
-    mode = str(translation.get("mode") or "only").strip().lower()
-    if mode not in ("only", "review"):
+    raw_mode = translation.get("mode")
+    # mode 只在缺省时取默认：false / 0 / [] 这类写错必须报出来，
+    # 不能被 or 吞成默认的 only，让用户以为评审已启用其实没生效
+    mode = "only" if raw_mode is None else raw_mode
+    if not isinstance(mode, str) or mode.strip().lower() not in ("only", "review"):
         raise TranslationConfigError(
-            f"translation.mode 只能是 only 或 review，当前为 {translation.get('mode')!r}"
+            f"translation.mode 只能是 only 或 review，当前为 {raw_mode!r}"
         )
+    mode = mode.strip().lower()
 
     providers = resolve_translation_providers(cfg)
     selected_id = _provider_id_field(translation.get("selected"), "translation.selected")
@@ -582,6 +602,14 @@ def validate_translation_config(cfg: dict | None) -> dict:
         if provider_id in checked:
             continue
         checked.add(provider_id)
+        # 类型检查必须在占位符/缺失检查之前：非字符串值参与 "example" in host
+        # 或 .strip() 会直接抛 TypeError，把可读的配置错误变成堆栈回溯
+        for field in ("host", "endpoint", "api_key", "model"):
+            if not isinstance(provider[field], str):
+                raise TranslationConfigError(
+                    f"翻译 provider「{provider_id}」的 {field} 必须是字符串，"
+                    f"当前为 {provider[field]!r}"
+                )
         missing = []
         if not provider["host"] or "example" in provider["host"]:
             missing.append("host")
