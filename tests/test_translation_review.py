@@ -580,6 +580,42 @@ class TestReviewCircuitBreaker:
 
         assert calls == ["api2", "api2"]
 
+    def test_whitespace_only_review_response_opens_circuit(self, monkeypatch):
+        review_requests = []
+        main_requests = []
+
+        class FakeResponse:
+            def __init__(self, content):
+                self.status_code = 200
+                self.headers = {}
+                self._content = content
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._content}}]}
+
+            def raise_for_status(self):
+                pass
+
+        def fake_post(url, **kwargs):
+            if "api2.fake-host.test" in url:
+                review_requests.append(url)
+                return FakeResponse("   \n  ")
+            main_requests.append(url)
+            items = json.loads(kwargs["json"]["messages"][1]["content"])
+            return FakeResponse(_batch_response(items, lambda item: "主译"))
+
+        monkeypatch.setattr(translator.requests, "post", fake_post)
+        monkeypatch.setattr(translator.time, "sleep", lambda *_: None)
+
+        blocks = translate_blocks(
+            _blocks(["a", "b", "c"]), config=self._cfg(batch_items=1), glossary={},
+        )
+
+        assert len(main_requests) == 3
+        # 空白响应是请求级失败：首批一次就熔断，后续批次不再请求评审 provider
+        assert len(review_requests) == 1
+        assert [block["translated_text"] for block in blocks] == ["主译"] * 3
+
     def test_concurrent_first_access_shares_one_set(self):
         """并发首次访问必须拿到同一个集合：锁外的 get-or-create 会互相覆盖。"""
         cfg = self._cfg()

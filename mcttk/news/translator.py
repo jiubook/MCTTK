@@ -647,7 +647,7 @@ def _review_candidate_unusable(previous: str, candidate: str) -> bool:
 def _review_once(review_items, provider, cfg, gls, label):
     """调用一个评审 provider 润色一批条目，返回 {原始 id: 润色后译文}。
 
-    请求级失败（重试耗尽或响应为空）返回 None，与"请求成功但返回不可用 JSON"
+    请求级失败（重试耗尽、响应为空或纯空白）返回 None，与"请求成功但返回不可用 JSON"
     的 {} 区分开：前者会让调用方在本轮运行内停用该 provider。
     """
     try:
@@ -672,7 +672,9 @@ def _review_once(review_items, provider, cfg, gls, label):
             response_schema=_BATCH_TRANSLATION_SCHEMA,
             provider=provider,
         )
-        if not raw:
+        if not raw or not str(raw).strip():
+            # 纯空白响应同样说明 provider 不可用：只判 not raw 会让它以
+            # "坏 JSON" 的身份绕过熔断，后续批次继续白等重试
             return None
         return _parse_review_translation(raw, review_items, label)
     except Exception as e:  # noqa: BLE001 - 评审失败必须回退到上一版，不能影响主翻译结果
