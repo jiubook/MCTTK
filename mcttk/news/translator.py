@@ -563,12 +563,16 @@ def _mark_review_provider_failed(cfg: dict, provider_id: str) -> bool:
         return True
 
 
-def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
+def _parse_review_translation(raw: str, review_items: list, label: str,
+                              candidate_cleaner=None) -> dict:
     """严格解析评审返回，返回 {原始 id: 润色后译文}。
 
     与主翻译不同，评审不能沿用"截断抢救"或按数值索引归一 id 的宽容策略：
     评审响应不完整、id 拼写不一致或译文不是字符串时，必须保留上一版，
     否则一次损坏的评审会覆盖已完成的译文。
+
+    candidate_cleaner 用于摘要等有专用清洗规则的场景：每轮候选在采纳前先清洗，
+    清洗后为空则丢弃该轮候选，避免「摘要：」这类包装覆盖上一轮有效润色。
     """
     parsed = _parse_json_response(raw)
     if isinstance(parsed, dict):
@@ -591,6 +595,7 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
     duplicated: set[str] = set()
     invalid_values = 0
     unusable_values = 0
+    cleaned_empty_values = 0
     for obj in entries:
         if not isinstance(obj, dict):
             continue
@@ -603,6 +608,11 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
             invalid_values += 1
             continue
         text = _clean_translation_value(value).strip()
+        if candidate_cleaner is not None:
+            text = str(candidate_cleaner(text) or "").strip()
+            if not text:
+                cleaned_empty_values += 1
+                continue
         if not text:
             continue
         if _review_candidate_unusable(previous_by_id.get(item_id, ""), text):
@@ -621,6 +631,9 @@ def _parse_review_translation(raw: str, review_items: list, label: str) -> dict:
     if unusable_values:
         log_warning("[评审] %s 忽略了 %d 条“无需修改”或长度骤减的评审返回，保留上一版",
                     label, unusable_values)
+    if cleaned_empty_values:
+        log_warning("[评审] %s 忽略了 %d 条清洗后为空的评审返回，保留上一版",
+                    label, cleaned_empty_values)
     if duplicated:
         log_warning("[评审] %s 忽略了重复的 id（保留首次出现的译文）: %s",
                     label, ", ".join(sorted(duplicated)))
@@ -646,7 +659,7 @@ def _review_candidate_unusable(previous: str, candidate: str) -> bool:
     return len(previous) >= 8 and len(candidate) * 3 < len(previous)
 
 
-def _review_once(review_items, provider, cfg, gls, label):
+def _review_once(review_items, provider, cfg, gls, label, candidate_cleaner=None):
     """调用一个评审 provider 润色一批条目，返回 {原始 id: 润色后译文}。
 
     请求级失败（重试耗尽、响应为空或纯空白）返回 None，与"请求成功但返回不可用 JSON"
@@ -678,13 +691,13 @@ def _review_once(review_items, provider, cfg, gls, label):
             # 纯空白响应同样说明 provider 不可用：只判 not raw 会让它以
             # "坏 JSON" 的身份绕过熔断，后续批次继续白等重试
             return None
-        return _parse_review_translation(raw, review_items, label)
+        return _parse_review_translation(raw, review_items, label, candidate_cleaner)
     except Exception as e:  # noqa: BLE001 - 评审失败必须回退到上一版，不能影响主翻译结果
         log_warning("[评审] %s 调用失败，保留上一版: %s", label, e)
         return {}
 
 
-def _run_review_chain(review_items, roles, cfg, gls, label):
+def _run_review_chain(review_items, roles, cfg, gls, label, candidate_cleaner=None):
     """按 reviewers 顺序跑 review_rounds 轮评审，返回 (当前条目, 被采纳过的条目 id)。"""
     current = [
         {
@@ -708,7 +721,7 @@ def _run_review_chain(review_items, roles, cfg, gls, label):
             if not active:
                 return current, reviewed_ids
             stage_label = f"{label} 第 {round_index} 轮 {provider_id}"
-            updated = _review_once(active, provider, cfg, gls, stage_label)
+            updated = _review_once(active, provider, cfg, gls, stage_label, candidate_cleaner)
             if updated is None:
                 if _mark_review_provider_failed(cfg, provider_id):
                     log_warning(
@@ -736,13 +749,16 @@ def _run_review_chain(review_items, roles, cfg, gls, label):
     return current, reviewed_ids
 
 
-def _apply_review_chain(review_items, roles, cfg, gls, label):
+def _apply_review_chain(review_items, roles, cfg, gls, label, candidate_cleaner=None):
     """按 reviewers 顺序跑 review_rounds 轮评审；失败或缺失条目保留上一版。"""
-    current, _ = _run_review_chain(review_items, roles, cfg, gls, label)
+    current, _ = _run_review_chain(
+        review_items, roles, cfg, gls, label, candidate_cleaner,
+    )
     return current
 
 
-def review_translation(text, source_text="", label="译文", config=None, glossary=None):
+def review_translation(text, source_text="", label="译文", config=None, glossary=None,
+                       candidate_cleaner=None):
     """对一段已完成的主翻译结果执行评审链；only 模式或评审失败时原样返回。"""
     if not text:
         return text
@@ -757,7 +773,9 @@ def review_translation(text, source_text="", label="译文", config=None, glossa
         "translated_text": str(text),
     }]
     try:
-        reviewed = _apply_review_chain(items, roles, cfg, gls, label)
+        reviewed = _apply_review_chain(
+            items, roles, cfg, gls, label, candidate_cleaner,
+        )
     except Exception as e:  # noqa: BLE001 - 评审异常不能影响已完成的主翻译
         log_warning("[评审] %s 评审异常，保留上一版: %s", label, e)
         return text
@@ -1178,6 +1196,9 @@ def summarize_translated(blocks: list, title: str = "", config=None, glossary=No
             label="摘要",
             config=cfg,
             glossary=gls,
+            # 每轮评审都按摘要规则清洗：包装文字（如「摘要：」）清洗后为空时
+            # 保留当前版本，不能让下一轮用空壳覆盖上一轮的有效润色
+            candidate_cleaner=_clean_summary,
         )
         if reviewed == candidate:
             # only 模式或评审失败时没改过候选：本地兜底摘要的首尾引号是正文原样，

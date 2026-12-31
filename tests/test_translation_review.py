@@ -1007,6 +1007,32 @@ class TestSummaryReview:
 
         assert out == "摘要初稿"
 
+    def test_summary_review_mid_chain_wrapper_keeps_previous_polish(self, monkeypatch):
+        """第二轮只返回「摘要：」时，不能冲掉第一轮已清洗并采纳的润色。"""
+        review_inputs = []
+
+        def fake_translate(text, **kwargs):
+            if _is_main_call(text, kwargs.get("provider")):
+                return "摘要初稿"
+            items = json.loads(text)
+            review_inputs.append(items[0]["translated_text"])
+            if len(review_inputs) == 1:
+                return _batch_response(items, lambda item: "摘要：第一轮润色")
+            return _batch_response(items, lambda item: "摘要：")
+
+        monkeypatch.setattr(translator, "translate_text", fake_translate)
+        cfg = self._summary_cfg()
+        cfg["translation"]["review_rounds"] = 2
+
+        out = translator.summarize_translated(
+            [{"type": "p", "translated_text": "正文内容"}],
+            config=cfg,
+            glossary={},
+        )
+
+        assert review_inputs == ["摘要初稿", "第一轮润色"]
+        assert out == "第一轮润色"
+
     def test_disabled_api_summary_skips_review_and_api(self, monkeypatch):
         calls = []
 
