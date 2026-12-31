@@ -11,7 +11,12 @@ import sys
 import time
 
 import mcttk.notify as notify
-from mcttk.core.config import load_config
+from mcttk.core.config import (
+    TranslationConfigError,
+    load_config,
+    resolve_translation_roles,
+    validate_translation_config,
+)
 from mcttk.core.glossary import load_glossary
 from mcttk.core.log_setup import (
     current_log_path,
@@ -59,7 +64,6 @@ def _run_notify_recheck(config: dict) -> None:
 
 def _log_config_summary(config: dict, mode: str, save_dir: str, state_file: str):
     """把本次运行的关键配置写进日志（不打印任何密钥）。"""
-    openai_cfg = config.get("openai_compat", {}) or {}
     news_types = config.get("news_types", {}) or {}
     enabled_types = [k for k, v in news_types.items() if v]
     feedback_cfg = config.get("feedback_site", {}) or {}
@@ -70,9 +74,22 @@ def _log_config_summary(config: dict, mode: str, save_dir: str, state_file: str)
     ]
 
     log_info("[配置] 模式: %s | 输出目录: %s | 状态文件: %s", mode, save_dir, state_file)
-    log_info("[配置] 翻译模型: %s @ %s（超时 %ss，max_tokens %s）",
-             openai_cfg.get("model", "-"), openai_cfg.get("host", "-"),
-             openai_cfg.get("timeout", "-"), openai_cfg.get("max_tokens", "-"))
+    try:
+        roles = resolve_translation_roles(config)
+    except TranslationConfigError as e:
+        log_warning("[配置] 翻译配置无法解析: %s", e)
+    else:
+        main_provider = roles["main"]
+        log_info(
+            "[配置] 翻译模式: %s | 主翻译: %s（%s @ %s，超时 %ss，max_tokens %s）",
+            roles["mode"], main_provider["id"], main_provider["model"], main_provider["host"],
+            main_provider["timeout"], main_provider["max_tokens"],
+        )
+        if roles["mode"] == "review":
+            log_info(
+                "[配置] 评审: %s（%d 轮）",
+                " → ".join(roles["reviewer_ids"]), roles["rounds"],
+            )
     log_info("[配置] 启用类型: %s", ", ".join(enabled_types) if enabled_types else "全部")
     log_info("[配置] Java 版本清单补齐: %s",
              "启用" if (config.get("version_manifest", {}) or {}).get("enabled", True) else "禁用")
@@ -207,11 +224,14 @@ def main():
 
     # 检查必要的 API 配置（非 post-only 模式需要）
     if not args.post_only:
-        api_key = config.get("openai_compat", {}).get("api_key", "")
-        host = config.get("openai_compat", {}).get("host", "")
-        if not api_key or "example" in host:
-            log_error("[配置] 未配置翻译 API（openai_compat.api_key / host），无法运行")
-            log_error("[配置] 请先在 config.json 中配置 openai_compat 部分，至少需要 host / api_key / model")
+        try:
+            validate_translation_config(config)
+        except TranslationConfigError as e:
+            log_error("[配置] 翻译 API 配置无效: %s", e)
+            log_error(
+                "[配置] 请检查 config.json 的 translation / translation_providers，"
+                "或旧版 openai_compat 的 host / api_key"
+            )
             sys.exit(1)
 
     # 通知回查放在本轮投稿之前：本轮新发布只登记待审核，下一轮这里确认任一平台可见后才推送

@@ -30,7 +30,8 @@ class TestConfigStructure:
 
     def test_required_top_level_keys(self, config):
         required = [
-            "openai_compat", "prompts", "minecraft_api", "http", "output", "retry",
+            "openai_compat", "translation", "translation_providers", "prompts",
+            "minecraft_api", "http", "output", "retry",
             "concurrency", "news_types", "feedback_site", "mcbbs", "bilibili",
             "notify", "summary", "version_manifest", "glossary",
         ]
@@ -52,10 +53,20 @@ class TestConfigStructure:
         assert oc["max_tokens"] > 0
         assert oc["timeout"] > 0
 
+    def test_translation_structure(self, config):
+        translation = config["translation"]
+        assert translation["mode"] in ("only", "review")
+        assert isinstance(translation["selected"], str)
+        assert isinstance(translation["main"], str)
+        assert isinstance(translation["reviewers"], list)
+        assert all(isinstance(item, str) for item in translation["reviewers"])
+        assert isinstance(translation["review_rounds"], int) and translation["review_rounds"] >= 1
+        assert isinstance(config["translation_providers"], dict)
+
     def test_prompts_keys(self, config):
         prompts = config["prompts"]
         for key in ["translate_text_default", "translate_blocks_system", "translate_title_system",
-                    "summarize_system"]:
+                    "translate_review_system", "summarize_system"]:
             assert key in prompts, f"prompts 缺少键: {key}"
             assert isinstance(prompts[key], str) and len(prompts[key]) > 0
 
@@ -292,6 +303,9 @@ class TestSampleConfig:
         assert "summarize_system" in data["prompts"], "config.sample.json 必须包含摘要提示词"
         assert "notify" in data, "config.sample.json 必须包含 notify 段"
         assert data["notify"] == DEFAULT_CONFIG["notify"], "模板与 DEFAULT_CONFIG 的 notify 默认值必须一致"
+        assert "translation" in data, "config.sample.json 必须包含 translation 段"
+        assert "translation_providers" in data, "config.sample.json 必须包含 translation_providers 段"
+        assert "translate_review_system" in data["prompts"], "config.sample.json 必须包含评审提示词"
 
     def test_sample_values_match_default_config(self):
         """模板与代码默认值逐项一致（模板可多一个 _comment 说明字段）。"""

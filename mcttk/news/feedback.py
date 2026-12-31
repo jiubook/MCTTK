@@ -21,6 +21,7 @@ from mcttk.news.parser import extract_blocks_in_order
 from mcttk.news.translator import (
     all_translatable_blocks_failed,
     blocks_to_plaintext,
+    review_translation,
     summarize_translated,
     translate_blocks,
     translate_text,
@@ -518,6 +519,12 @@ def process_feedback_news(news_item: dict, config: dict) -> dict:
     translated_title = translate_text(
         title_to_translate,
         system_prompt=config["prompts"]["translate_title_system"],
+        config=config,
+    ) or ""
+    translated_title = review_translation(
+        translated_title,
+        source_text=title_to_translate,
+        label="标题",
         config=config,
     ) or ""
     if translated_title:
